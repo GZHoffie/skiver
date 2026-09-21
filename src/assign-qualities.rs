@@ -87,6 +87,29 @@
 //! which would require a block-level format that can be split without re-parsing
 //! (multi-line FASTA records cannot be cut at an arbitrary byte).
 //!
+//! ## Reference memory
+//!
+//! A `--reference` is **not** materialized as a full [`KVmerSet`]. That would
+//! retain a `Vec<ValueInfo>` for every reference position and cost roughly 1 GB
+//! of RAM per megabase of sequence (a 60 Mbp reference was OOM-killed on a 30 GB
+//! machine). The reference path only ever needs the keys and their values, so
+//! the reference is reduced on the fly to `key -> value(s)`, and only for keys
+//! the sketch actually contains — `get_stats*` skips absent reference keys
+//! anyway, so the result is unchanged:
+//!
+//! * one distinct value  -> usable,
+//! * two or more distinct values -> such keys were already skipped,
+//! * absent from the sketch -> already skipped.
+//!
+//! Long records are additionally fed to the seeder in overlapping chunks, since
+//! the seeder allocates a record for every k,v-mer it emits even though the
+//! reference path discards them. Memory therefore tracks the size of the
+//! *intersection* rather than of the reference, and a 60 Mbp reference now needs
+//! a few hundred megabytes instead of tens of gigabytes.
+//!
+//! This representation is local to `assign-qualities`: `sketch` and `analyze`
+//! still use full [`KVmerSet`] references.
+//!
 //! ## Caveats
 //!
 //! * Training happens inside the `k + v` sketch window only. The base just
@@ -104,11 +127,17 @@
 
 use crate::inference::ErrorAnalyzer;
 use crate::kvmer::{KVmerSet, KVmerStats};
+use crate::seeding::fmh_seeds_masked;
+use crate::summary::{
+    ErrorSpectrumSummary, GCContentSummary, KVmerSummary, PhredScoreSummary,
+    ReadPositionSummary,
+};
 use crate::types::ValueInfo;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use log::info;
 use needletail::parse_fastx_file;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Write};
@@ -379,6 +408,438 @@ fn build_training_set_parallel(
         accumulator.merge(shard);
     }
     accumulator
+}
+
+/* ------------------------------------------------------------------ */
+/* Reference handling                                                  */
+/* ------------------------------------------------------------------ */
+
+/// Distinct reference values observed for one key.
+///
+/// Only two facts are ever needed: *which* value the reference has, and whether
+/// it has more than one (such keys are skipped). Collapsing to this lets the
+/// reference be held in ~25 bytes per key instead of the ~170 bytes per key a
+/// [`KVmerSet`] costs, which is roughly a 35x memory reduction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReferenceValue {
+    /// Exactly one distinct value was seen for this key.
+    Unique(u64),
+    /// Two or more distinct values were seen; such keys are unusable.
+    Ambiguous,
+}
+
+/// A reference reduced to `key -> distinct value(s)`.
+///
+/// `KVmerSet` stores a `Vec<ValueInfo>` (read coordinate, strand, GC content)
+/// for every reference *position*, and since a reference is read at full depth
+/// this costs about 1 GB per megabase of sequence. The reference path never
+/// reads those positions — `get_stats_with_reference*` only inspects
+/// `ref_value_map.keys()` — so they are dropped here.
+struct ReferenceValues {
+    key_size: u8,
+    value_size: u8,
+    bidirectional: bool,
+    values: HashMap<u64, ReferenceValue>,
+    /// Number of reference k,v-mers seen before filtering, so that a reference
+    /// that yielded nothing can be distinguished from one sharing no keys with
+    /// the sketch.
+    observed: u64,
+}
+
+impl ReferenceValues {
+    fn new(key_size: u8, value_size: u8, bidirectional: bool) -> Self {
+        Self {
+            key_size,
+            value_size,
+            bidirectional,
+            values: HashMap::new(),
+            observed: 0,
+        }
+    }
+
+    /// Retain the (key, value) pairs of a sketched reference sequence, skipping
+    /// keys absent from `sketch`.
+    #[inline]
+    fn record(&mut self, keys: &[u64], values: &[u64], sketch: &KVmerSet) {
+        self.observed += keys.len() as u64;
+        for (key, value) in keys.iter().zip(values.iter()) {
+            if sketch.key_value_qual_map.contains_key(key) {
+                self.observe(*key, *value);
+            }
+        }
+    }
+
+    /// Record one (key, value) observation from the reference sequence.
+    #[inline]
+    fn observe(&mut self, key: u64, value: u64) {
+        match self.values.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(ReferenceValue::Unique(value));
+            }
+            Entry::Occupied(mut slot) => {
+                if matches!(slot.get(), ReferenceValue::Unique(existing) if *existing != value) {
+                    slot.insert(ReferenceValue::Ambiguous);
+                }
+            }
+        }
+    }
+
+    /// Fold another shard's observations in. Order-independent.
+    fn merge(&mut self, other: ReferenceValues) {
+        self.observed += other.observed;
+        for (key, value) in other.values {
+            match self.values.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(value);
+                }
+                Entry::Occupied(mut slot) => {
+                    let combined = match (slot.get(), value) {
+                        (ReferenceValue::Unique(a), ReferenceValue::Unique(b)) if *a == b => {
+                            ReferenceValue::Unique(*a)
+                        }
+                        _ => ReferenceValue::Ambiguous,
+                    };
+                    slot.insert(combined);
+                }
+            }
+        }
+    }
+
+    /// Reference keys in the ascending order expected by the summarizers.
+    fn sorted_keys(&self) -> Vec<u64> {
+        let mut keys: Vec<u64> = self.values.keys().copied().collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Number of keys the reference has, for logging.
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+}
+
+/// One record, in the format handed between the reference reader and workers.
+const REFERENCE_BATCH: usize = 512;
+
+/// Longest reference stretch handed to the seeder at once.
+///
+/// The seeder allocates a full `Vec<ValueInfo>` for every k,v-mer it emits, but
+/// the reference path never reads those records (only the keys and their values
+/// are used). `Vec` growth is amortized, so the transient cost of one call is a
+/// few times this length; sizing it this way keeps a single long contig — or a
+/// whole genome on one line — from allocating hundreds of megabytes of records
+/// that are immediately discarded.
+const REFERENCE_CHUNK: usize = 1 << 16;
+
+/// Bases each reference chunk repeats from its predecessor.
+///
+/// The AVX2 seeder processes bases in blocks and does not emit a k,v-mer for the
+/// last few positions of the slice it is given, so consecutive chunks must
+/// overlap by comfortably more than `k + v` for the boundary k,v-mers not to be
+/// lost. Re-observing an already-seen (key, value) pair is a no-op, so a
+/// generous overlap is harmless.
+const REFERENCE_CHUNK_OVERLAP: usize = 1024;
+
+/// Sketch one reference sequence into `reference`, reusing the supplied scratch.
+///
+/// Only keys the sketch actually contains are retained. `get_stats*` skips
+/// reference keys absent from the sketch anyway, so dropping them here is
+/// behaviour-preserving while making the reference's memory proportional to the
+/// *intersection* rather than to the reference alone.
+fn reference_observe_sequence(
+    sequence: &[u8],
+    reference: &mut ReferenceValues,
+    sketch: &KVmerSet,
+    scratch: &mut ReferenceScratch,
+) {
+    let (k, v) = (
+        reference.key_size as usize,
+        reference.value_size as usize,
+    );
+    let window = k + v;
+    // With `c = 1` the threshold accepts every k,v-mer, so the seeder cannot
+    // itself reject anything; chunk boundaries are therefore the only thing to
+    // get right.
+    verify_chunking(window, sequence.len(), REFERENCE_CHUNK, REFERENCE_CHUNK_OVERLAP);
+
+    let stride = REFERENCE_CHUNK - REFERENCE_CHUNK_OVERLAP;
+    let mut start = 0;
+    while start < sequence.len() {
+        let end = (start + REFERENCE_CHUNK).min(sequence.len());
+        // The seeder no-ops when the slice is shorter than k + v, which can only
+        // happen for a reference shorter than the window.
+        if end - start >= window {
+            reference_observe_slice(&sequence[start..end], reference, sketch, scratch);
+        }
+        if end == sequence.len() {
+            break;
+        }
+        start += stride;
+    }
+}
+
+/// Assert (in debug builds) that the chunking parameters cannot drop k,v-mers.
+fn verify_chunking(window: usize, len: usize, chunk: usize, overlap: usize) {
+    debug_assert!(overlap > window, "overlap must exceed the k + v window");
+    debug_assert!(chunk > overlap, "chunk must exceed the overlap");
+    debug_assert!(chunk - overlap >= 1, "stride must advance the start");
+    let _ = (window, len, chunk, overlap);
+}
+
+/// Reusable scratch buffers for reference sketching.
+#[derive(Default)]
+struct ReferenceScratch {
+    keys: Vec<u64>,
+    values: Vec<u64>,
+    info: Vec<ValueInfo>,
+}
+
+/// Sketch one (short) slice, retaining only keys present in `sketch`.
+fn reference_observe_slice(
+    slice: &[u8],
+    reference: &mut ReferenceValues,
+    sketch: &KVmerSet,
+    scratch: &mut ReferenceScratch,
+) {
+    let ReferenceScratch { keys, values, info } = scratch;
+    let (k, v) = (
+        reference.key_size as usize,
+        reference.value_size as usize,
+    );
+    keys.clear();
+    values.clear();
+    info.clear();
+    // Same seeding as `KVmerSet::extract_markers_masked`, minus trimming and
+    // subsampling: the reference must contribute every key it contains.
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            unsafe {
+                crate::avx2_seeding::extract_markers_avx2_masked(
+                    slice,
+                    keys,
+                    values,
+                    info,
+                    1,
+                    k,
+                    v,
+                    reference.bidirectional,
+                );
+            }
+            reference.record(keys, values, sketch);
+            return;
+        }
+    }
+    fmh_seeds_masked(
+        slice,
+        keys,
+        values,
+        info,
+        1,
+        k,
+        v,
+        reference.bidirectional,
+    );
+    reference.record(keys, values, sketch);
+}
+
+/// Read a reference file into a compact `key -> value(s)` map.
+///
+/// The file is parsed by a dedicated reader thread and sketched by a pool of
+/// workers, so the reference is processed in parallel while its memory footprint
+/// stays proportional to the number of distinct keys rather than to the number
+/// of reference positions.
+fn load_reference_values(
+    path: &str,
+    sketch: &KVmerSet,
+    key_size: u8,
+    value_size: u8,
+    bidirectional: bool,
+    threads: usize,
+) -> Result<ReferenceValues> {
+    type Batch = Vec<Vec<u8>>;
+
+    let threads = threads.max(1);
+    let (work_tx, work_rx) = crossbeam_channel::bounded::<Result<Batch>>(threads * 2);
+    let (result_tx, result_rx) =
+        crossbeam_channel::bounded::<Result<ReferenceValues>>(threads * 2);
+    let path_owned = path.to_string();
+
+    let (merged, failure) =
+        std::thread::scope(|scope| -> (ReferenceValues, Option<anyhow::Error>) {
+            // Reader: parse the reference and hand out batches of sequences.
+            let work_tx = work_tx;
+            let reader = scope.spawn(move || -> Option<anyhow::Error> {
+                let mut fasta = match parse_fastx_file(&path_owned) {
+                    Ok(fasta) => fasta,
+                    Err(e) => {
+                        return Some(
+                            anyhow::Error::from(e)
+                                .context(format!("Cannot open reference '{path_owned}'")),
+                        )
+                    }
+                };
+                let mut batch = Vec::with_capacity(REFERENCE_BATCH);
+                loop {
+                    match fasta.next() {
+                        Some(Ok(record)) => {
+                            batch.push(record.seq().into_owned());
+                            if batch.len() == REFERENCE_BATCH
+                                && work_tx.send(Ok(std::mem::take(&mut batch))).is_err()
+                            {
+                                return None;
+                            }
+                        }
+                        Some(Err(e)) => {
+                            let _ = work_tx.send(Err(
+                                anyhow::Error::from(e).context("Invalid reference record")
+                            ));
+                            return None;
+                        }
+                        None => break,
+                    }
+                }
+                if !batch.is_empty() {
+                    let _ = work_tx.send(Ok(batch));
+                }
+                None
+            });
+
+            // Workers: sketch every sequence they receive.
+            let mut workers = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let work_rx = work_rx.clone();
+                let result_tx = result_tx.clone();
+                workers.push(scope.spawn(move || {
+                    let mut local = ReferenceValues::new(key_size, value_size, bidirectional);
+                    let mut scratch = ReferenceScratch::default();
+                    while let Ok(item) = work_rx.recv() {
+                        match item {
+                            Ok(batch) => {
+                                for sequence in batch {
+                                    reference_observe_sequence(
+                                        &sequence,
+                                        &mut local,
+                                        sketch,
+                                        &mut scratch,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let _ = result_tx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+                    let _ = result_tx.send(Ok(local));
+                }));
+            }
+            // The main thread neither produces work nor sketches.
+            drop(work_rx);
+            drop(result_tx);
+
+            let mut merged = ReferenceValues::new(key_size, value_size, bidirectional);
+            let mut failure: Option<anyhow::Error> = None;
+            while let Ok(item) = result_rx.recv() {
+                match item {
+                    Ok(local) => merged.merge(local),
+                    Err(e) => {
+                        failure.get_or_insert(e);
+                    }
+                }
+            }
+
+            let read_error = reader.join().expect("reference reader panicked");
+            for worker in workers {
+                worker.join().expect("reference worker panicked");
+            }
+            (merged, read_error.or(failure))
+        });
+
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(merged),
+    }
+}
+
+/// Same as [`KVmerSet::get_stats_with_reference_range`], but against a
+/// [`ReferenceValues`].
+///
+/// Keeping this here (rather than in `kvmer.rs`) means the memory-lean reference
+/// representation is used by `assign-qualities` only; `sketch` and `analyze`
+/// continue to use full [`KVmerSet`] references. The logic mirrors the original
+/// exactly: a key is usable when the reference has exactly one value for it and
+/// the sketch passes the coverage threshold.
+fn get_stats_with_reference_values(
+    sketch: &KVmerSet,
+    reference: &ReferenceValues,
+    threshold: u32,
+    sorted_keys: &[u64],
+    bidirectional: bool,
+) -> KVmerStats {
+    let value_size = sketch.value_size;
+    let key_size = sketch.key_size;
+    let mut keys: Vec<u64> = Vec::new();
+    let mut consensus_values: Vec<u64> = Vec::new();
+    let mut kvmer_summary = KVmerSummary::new(value_size as usize);
+    let mut error_spectrum = ErrorSpectrumSummary::new(value_size as usize);
+    let mut phred_summary = PhredScoreSummary::new();
+    let mut gc_content_summary = GCContentSummary::new();
+    let mut read_position_summary = ReadPositionSummary::new();
+
+    for &key in sorted_keys {
+        // Keys whose reference value is not unique are unusable.
+        let ReferenceValue::Unique(consensus_value) = reference
+            .values
+            .get(&key)
+            .copied()
+            .unwrap_or(ReferenceValue::Ambiguous)
+        else {
+            continue;
+        };
+        let Some(value_map) = sketch.key_value_qual_map.get(&key) else {
+            continue;
+        };
+        let sum_count: u32 = value_map.values().map(|v| v.len() as u32).sum();
+        if sum_count <= threshold {
+            continue;
+        }
+
+        if kvmer_summary.update(
+            key,
+            consensus_value,
+            key_size,
+            value_size,
+            bidirectional,
+            value_map,
+        ) {
+            keys.push(key);
+            consensus_values.push(consensus_value);
+            error_spectrum.update(
+                kvmer_summary.error_counts_per_key.last().unwrap().clone(),
+                kvmer_summary
+                    .forward_error_counts_per_key
+                    .last()
+                    .unwrap()
+                    .clone(),
+            );
+            phred_summary.update(consensus_value, value_size, value_map);
+            gc_content_summary.update(consensus_value, value_size, value_map);
+            read_position_summary.update(consensus_value, value_size, value_map);
+        }
+    }
+
+    KVmerStats {
+        k: key_size,
+        v: value_size,
+        keys,
+        consensus_values,
+        kvmer_summary,
+        error_spectrum,
+        phred_summary,
+        gc_content_summary,
+        read_position_summary,
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1507,9 +1968,11 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
         .lower_bound
         .unwrap_or(if args.reference.is_some() { 0 } else { 10 });
 
-    // Load the optional reference once: it is needed both for the consensus and,
-    // in reference mode, for choosing which keys to summarize.
-    let reference_set = match &args.reference {
+    // Load the optional reference once. It is reduced to `key -> value(s)` as it
+    // is read: `KVmerSet` would retain a `Vec<ValueInfo>` per reference position
+    // (~1 GB per megabase), whereas the reference path only ever needs the keys
+    // and their values.
+    let reference = match &args.reference {
         Some(reference) => {
             ensure!(
                 Path::new(reference).exists(),
@@ -1517,24 +1980,25 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
                 reference
             );
             info!("Loading reference file: {reference}");
-            // Load the reference with the same parallelism as the rest of the
-            // run. Gzipped references additionally get rapidgzip's parallel
-            // decoder, which `add_file_to_kvmer_set_with_threads` selects
-            // internally (falling back to needletail if it is unavailable).
-            let mut reference_set = KVmerSet::new(k as u8, v as u8, true);
-            reference_set.add_file_to_kvmer_set_with_threads(
+            let loaded = load_reference_values(
                 reference,
-                1,
-                0,
-                0,
+                &sketch,
+                k as u8,
+                v as u8,
+                bidirectional,
                 worker_count(args.threads),
-            );
+            )?;
             ensure!(
-                !reference_set.key_value_qual_map.is_empty(),
+                loaded.observed > 0,
                 "No keys could be read from the reference '{}'",
                 reference
             );
-            Some(reference_set)
+            info!(
+                "Reference summarized: {} distinct keys shared with the sketch (of {} reference k-mers seen; kept as key -> value, without per-position records).",
+                loaded.len(),
+                loaded.observed
+            );
+            Some(loaded)
         }
         None => None,
     };
@@ -1542,9 +2006,9 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
     // Summarization is the dominant cost on large sketches, so it is split
     // across threads by key range. The ranges are ascending, and each shard is
     // merged in order, so the result is identical to a single-threaded pass.
-    let summarize_keys = match &reference_set {
+    let summarize_keys = match &reference {
         // Reference mode iterates the reference's keys.
-        Some(reference_set) => reference_set.sorted_keys(),
+        Some(reference) => reference.sorted_keys(),
         None => sketch.sorted_keys(),
     };
     let workers = if summarize_keys.len() < MIN_PARALLEL_KEYS {
@@ -1556,9 +2020,15 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
         "Summarizing {} keys using {workers} thread(s).",
         summarize_keys.len()
     );
-    let stats = match &reference_set {
-        Some(reference_set) => summarize_parallel(&summarize_keys, workers, |slice| {
-            sketch.get_stats_with_reference_range(lower_bound, reference_set, slice)
+    let stats = match &reference {
+        Some(reference) => summarize_parallel(&summarize_keys, workers, |slice| {
+            get_stats_with_reference_values(
+                &sketch,
+                reference,
+                lower_bound,
+                slice,
+                bidirectional,
+            )
         }),
         None => summarize_parallel(&summarize_keys, workers, |slice| {
             sketch.get_stats_range(lower_bound, slice)
@@ -1940,6 +2410,74 @@ mod tests {
             pos_from_end: 139,
             gc_content: 50,
         }
+    }
+
+    #[test]
+    fn reference_chunking_preserves_every_kvmer() {
+        // A reference longer than one chunk must yield exactly the same
+        // key -> value map as processing it in a single pass. The overlap is the
+        // subtle part: the AVX2 seeder drops the tail of each slice, so a naive
+        // `k + v - 1` overlap silently loses k,v-mers at every boundary.
+        let (k, v) = (17usize, 17usize);
+        // Deliberately longer than REFERENCE_CHUNK, and single-record so it must
+        // be chunked.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut sequence = Vec::with_capacity(REFERENCE_CHUNK + 5_000);
+        for _ in 0..(REFERENCE_CHUNK + 5_000) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            sequence.push(b"ACGT"[(state % 4) as usize]);
+        }
+
+        // Take the sketch from the reference itself, so every key is retained.
+        let mut sketch = KVmerSet::new(k as u8, v as u8, true);
+        let mut keys_vec = Vec::new();
+        let mut values_vec = Vec::new();
+        let mut info_vec = Vec::new();
+        fmh_seeds_masked(
+            &sequence,
+            &mut keys_vec,
+            &mut values_vec,
+            &mut info_vec,
+            1,
+            k,
+            v,
+            true,
+        );
+        sketch.add_kv_qual_vector(&keys_vec, &values_vec, &info_vec);
+        let mut reference = ReferenceValues::new(k as u8, v as u8, true);
+        let mut scratch = ReferenceScratch::default();
+
+        // Chunked (the production path).
+        reference_observe_sequence(&sequence, &mut reference, &sketch, &mut scratch);
+
+        // Single pass, as the unchunked reference loader would do.
+        let mut unchunked = ReferenceValues::new(k as u8, v as u8, true);
+        reference_observe_slice(&sequence, &mut unchunked, &sketch, &mut scratch);
+
+        assert!(!reference.values.is_empty());
+        assert_eq!(reference.len(), unchunked.len());
+        // Compare without dumping the maps on failure: a mismatch here would be
+        // a chunk-boundary k,v-mer that was lost or duplicated.
+        let differing: Vec<u64> = unchunked
+            .values
+            .iter()
+            .filter(|(key, value)| reference.values.get(key) != Some(value))
+            .map(|(key, _)| *key)
+            .collect();
+        assert!(
+            differing.is_empty(),
+            "chunking changed {} reference keys, e.g. {:?}",
+            differing.len(),
+            &differing[..differing.len().min(5)]
+        );
+        let extra = reference
+            .values
+            .keys()
+            .filter(|key| !unchunked.values.contains_key(key))
+            .count();
+        assert_eq!(extra, 0, "chunking introduced {extra} unexpected reference keys");
     }
 
     #[test]

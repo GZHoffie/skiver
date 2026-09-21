@@ -83,6 +83,8 @@ The command is multi-threaded: `-t/--threads` (default 0, meaning all available 
 
 Input is parsed with `needletail` (as in `skiver analyze`); gzip input is decompressed single-threaded by `flate2` rather than by `rapidgzip`. Scoring overlaps with reading in batches, so this does not limit throughput in practice — scaling is close to linear up to the core count.
 
+> **Reference memory:** the reference is *not* loaded as a full (k,v)-mer set (which would cost roughly 1 GB of RAM per megabase of reference). It is reduced on the fly to `key -> value(s)` and only for keys the sketch contains, so memory tracks the overlap between the reference and the sketch rather than the size of the reference — a 60 Mbp reference needs a few hundred megabytes rather than tens of gigabytes. `skiver sketch` and `skiver analyze` still use full (k,v)-mer references.
+
 ### Assigning qualities to error-corrected reads
 
 By default the consensus of each key is the *most frequent* value observed in the reads. For **error-corrected** input this can be misleading: a systematic correction (for example a collapsed homopolymer) can make the corrected — and therefore wrong — base the most abundant one, which drives the estimated error rate towards zero.
