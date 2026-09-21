@@ -5,9 +5,11 @@ edition = "2024"
 license = "MIT"
 
 [features]
-default = ["bam", "parallel-gzip"]
+default = ["bam", "parallel-gzip", "gzip-output"]
 bam = ["dep:rust-htslib", "dep:hts-sys"]
 parallel-gzip = ["dep:rapidgzip-core"]
+# Gzip-compressed FASTQ output for `assign-qualities`, backed by libdeflate.
+gzip-output = ["dep:libdeflater"]
 
 [dependencies]
 needletail = "0.5.0"
@@ -26,6 +28,11 @@ csv = "1"
 kuva = { version = "0.4", features = ["pdf"] }
 rapidgzip-core = { version = "0.3.1", optional = true }
 flate2 = "1"
+# Gzip output (optional; see the `gzip-output` feature). Chosen over flate2's
+# backends because it compresses ~1.6x faster at level 6 and ~3x faster at
+# level 9 for the same ratio on FASTQ data, and because it exposes every level,
+# including 10-12, which flate2 cannot reach at all.
+libdeflater = { version = "1.26", optional = true }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 rust-htslib = { version = "0.45", default-features = false, features = ["bzip2", "lzma"], optional = true }

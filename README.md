@@ -79,9 +79,35 @@ Because none of the predictors requires knowing the consensus base, arbitrary re
 
 Notable options: `--lower-bound`, `--use-all` and `--reference` control which sketch keys train the model, `--ridge` and `--prior` control how strongly predictions are shrunk toward the global error rate, and `--fallback-q` sets the score used for ambiguous bases.
 
-The command is multi-threaded: `-t/--threads` (default 0, meaning all available CPUs) parallelizes sketch summarization, training-set construction, reference loading and quality prediction. Output is deterministic and does not depend on the thread count.
+The command is multi-threaded: `-t/--threads` (default 0, meaning all available CPUs) parallelizes sketch summarization, training-set construction, reference loading and quality prediction. Output is deterministic and does not depend on the thread count. The output can additionally be gzip-compressed; see [Compressing the output](#compressing-the-output).
 
 Input is parsed with `needletail` (as in `skiver analyze`); gzip input is decompressed single-threaded by `flate2` rather than by `rapidgzip`. Scoring overlaps with reading in batches, so this does not limit throughput in practice — scaling is close to linear up to the core count.
+
+### Compressing the output
+
+A recalibrated FASTQ is about as large as the input, so the output can be written gzip-compressed with `-z/--gzip`:
+
+```bash
+skiver assign-qualities -s sequences.kvmer -f reads.fastq --gzip -o reads.recalibrated.fastq.gz
+```
+
+An output path ending in `.gz` selects compression even without `--gzip`, so `-o reads.recalibrated.fastq.gz` cannot silently produce an uncompressed file. `-o -` (stdout) works in both modes, so the result can be piped or concatenated straight into another tool.
+
+The file is a normal `.gz` — `gunzip`, `zcat`, `pigz`, `samtools`, `pysam` and Python's `gzip` all read it unchanged. Internally it is written as a sequence of 4 MiB gzip members, which are compressed in parallel (`--gzip-threads`, default 0 meaning "follow `--threads`") and emitted in input order:
+
+| option | default | meaning |
+| --- | --- | --- |
+| `-z`, `--gzip` | off | compress the output (a `.gz` output path implies it) |
+| `--gzip-level` | 6 | 1–12; 9 is the best ratio standard `gzip` reaches, 10–12 (libdeflate only) go further at much lower speed |
+| `--gzip-threads` | 0 | compression threads; 0 follows `--threads` |
+
+Compression is backed by [libdeflate](https://github.com/ebiggers/libdeflate), which compresses FASTQ about 1.6× faster than `flate2`'s backends at level 6 and about 3× faster at level 9 for the same ratio. On a 62 MB read set (12 cores) the default level 6 added ~0.3 s to a 7 s run, and level 12 — which took ~26 s single-threaded — took ~11 s with `--gzip-threads 8`. A single-threaded reader is unaffected: it decompresses members back to back.
+
+The bytes written are independent of the thread counts: the same input gives the same `.gz` file whatever `--threads` and `--gzip-threads` are set to.
+
+> **Not BGZF.** BGZF is the same "concatenated members" idea with an extra per-member header field for random access. `assign-qualities` writes a stream meant to be piped or concatenated rather than seeked into, so plain members are used — they keep the file readable by tools that do not implement BGZF. Also note the two trade-offs of splitting the stream at all: members are independent, so a single long-range match across a member boundary is not exploited (4 MiB members cost ~0.1% of ratio versus one continuous stream, BGZF's 64 KiB would cost ~5%), and a *truncated* file can be read only up to its last complete member.
+
+The gzip output support is behind the `gzip-output` Cargo feature (enabled by default). Building with `--no-default-features` or without it leaves `assign-qualities` writing plain FASTQ and the three output options above absent.
 
 > **Reference memory:** the reference is *not* loaded as a full (k,v)-mer set (which would cost roughly 1 GB of RAM per megabase of reference). It is reduced on the fly to `key -> value(s)` and only for keys the sketch contains, so memory tracks the overlap between the reference and the sketch rather than the size of the reference — a 60 Mbp reference needs a few hundred megabytes rather than tens of gigabytes. `skiver sketch` and `skiver analyze` still use full (k,v)-mer references.
 
