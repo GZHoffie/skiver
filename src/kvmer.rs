@@ -458,7 +458,26 @@ impl KVmerSet {
         (key_containment, key_value_containment)
     }
 
+    /// All keys of this set in the ascending order used by `get_stats*`.
+    pub fn sorted_keys(&self) -> Vec<u64> {
+        let mut keys: Vec<u64> = self.key_value_qual_map.keys().copied().collect();
+        keys.sort_unstable();
+        keys
+    }
+
     pub fn get_stats(&self, threshold: u32) -> KVmerStats {
+        let keys = self.sorted_keys();
+        self.get_stats_range(threshold, &keys)
+    }
+
+    /// Summarize only `sorted_keys`, which must be a subset of this set's keys in
+    /// ascending order.
+    ///
+    /// Splitting a sketch into disjoint ascending key ranges and merging the
+    /// results with `KVmerStats::merge` yields exactly the same summary as a
+    /// single call on the full key list, which is what allows `assign-qualities`
+    /// to parallelize this step.
+    pub fn get_stats_range(&self, threshold: u32, sorted_keys: &[u64]) -> KVmerStats {
         let mut keys: Vec<u64> = Vec::new();
         let mut consensus_values: Vec<u64> = Vec::new();
         let mut kvmer_summary = KVmerSummary::new(self.value_size as usize);
@@ -467,9 +486,7 @@ impl KVmerSet {
         let mut gc_content_summary = GCContentSummary::new();
         let mut read_position_summary = ReadPositionSummary::new();
 
-        let mut sorted_keys: Vec<u64> = self.key_value_qual_map.keys().copied().collect();
-        sorted_keys.sort_unstable();
-        for key in sorted_keys {
+        for &key in sorted_keys {
             let value_map = &self.key_value_qual_map[&key];
             // find the consensus (most frequent) value
             let mut max_count = 0;
@@ -514,6 +531,20 @@ impl KVmerSet {
 
     #[allow(unused)]
     pub fn get_stats_with_reference(&self, threshold: u32, reference: &KVmerSet) -> KVmerStats {
+        let keys = reference.sorted_keys();
+        self.get_stats_with_reference_range(threshold, reference, &keys)
+    }
+
+    /// Summarize only `sorted_keys` of the **reference**, which must be a subset
+    /// of the reference's keys in ascending order. `get_stats_range`'s
+    /// partitioning contract applies here too.
+    #[allow(unused)]
+    pub fn get_stats_with_reference_range(
+        &self,
+        threshold: u32,
+        reference: &KVmerSet,
+        sorted_keys: &[u64],
+    ) -> KVmerStats {
         let mut keys: Vec<u64> = Vec::new();
         let mut consensus_values: Vec<u64> = Vec::new();
         let mut kvmer_summary = KVmerSummary::new(self.value_size as usize);
@@ -525,9 +556,7 @@ impl KVmerSet {
         // for debugging: the number of k-mers that the read set shares with the reference
         let mut shared_kmer_count: u32 = 0;
 
-        let mut sorted_keys: Vec<u64> = reference.key_value_qual_map.keys().copied().collect();
-        sorted_keys.sort_unstable();
-        for key in sorted_keys {
+        for &key in sorted_keys {
             let ref_value_map = &reference.key_value_qual_map[&key];
 
             if !self.key_value_qual_map.contains_key(&key) {

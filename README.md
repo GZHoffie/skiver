@@ -79,6 +79,8 @@ Because none of the predictors requires knowing the consensus base, arbitrary re
 
 Notable options: `--lower-bound`, `--use-all` and `--reference` control which sketch keys train the model, `--ridge` and `--prior` control how strongly predictions are shrunk toward the global error rate, and `--fallback-q` sets the score used for ambiguous bases.
 
+The command is multi-threaded: `-t/--threads` (default 0, meaning all available CPUs) parallelizes sketch summarization, training-set construction and quality prediction. Output is deterministic and does not depend on the thread count.
+
 ### Assigning qualities to error-corrected reads
 
 By default the consensus of each key is the *most frequent* value observed in the reads. For **error-corrected** input this can be misleading: a systematic correction (for example a collapsed homopolymer) can make the corrected — and therefore wrong — base the most abundant one, which drives the estimated error rate towards zero.

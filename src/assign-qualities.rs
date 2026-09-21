@@ -53,6 +53,21 @@
 //! requires knowing the consensus base — which is what makes prediction possible
 //! for arbitrary input.
 //!
+//! ## Parallelism
+//!
+//! `--threads` (0 = all CPUs) controls three stages, all of which are
+//! deterministic, so the output does not depend on the thread count:
+//!
+//! * Sketch summarization and training-set construction are split by contiguous
+//!   ascending key ranges and merged in range order, which reproduces a
+//!   single-threaded pass exactly (see `summarize_parallel` and
+//!   `KVmerStats::merge`).
+//! * Scoring uses a reader thread, a pool of scoring workers and an ordered
+//!   writer, so records are emitted in input order.
+//!
+//! The logistic fit itself is single-threaded; it is dominated by a small dense
+//! solve and is not worth parallelizing.
+//!
 //! ## Caveats
 //!
 //! * Training happens inside the `k + v` sketch window only. The base just
@@ -69,9 +84,9 @@
 //! * Existing Phred scores in FASTQ input are ignored.
 
 use crate::inference::ErrorAnalyzer;
-use crate::kvmer::KVmerSet;
+use crate::kvmer::{KVmerSet, KVmerStats};
 use crate::types::ValueInfo;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Args;
 use log::info;
 use needletail::parse_fastx_file;
@@ -137,6 +152,15 @@ pub struct AssignQualitiesArgs {
         help = "Reference FASTA/FASTQ used to define the consensus value of each key. This is the recommended mode for error-corrected FASTA input, where the most frequent value following a key is frequently the corrected (i.e. most abundant) one rather than the erroneous one. Reference keys with more than one value are skipped. As in `analyze`, --use-all is recommended together with a reference."
     )]
     pub reference: Option<String>,
+
+    #[clap(
+        short = 't',
+        long = "threads",
+        default_value_t = 0,
+        help_heading = "ALGORITHM",
+        help = "Number of worker threads. 0 uses all available CPUs. One thread is used when a sketch is small enough that parallelism would not pay off."
+    )]
+    pub threads: usize,
 
     #[clap(
         short = 'e',
@@ -227,6 +251,115 @@ impl AssignQualitiesArgs {
             Some(PathBuf::from(&self.output))
         }
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Parallelism                                                         */
+/* ------------------------------------------------------------------ */
+
+/// Below this many sketched keys the setup cost of spawning threads outweighs
+/// the work, so a single thread is used regardless of `--threads`.
+const MIN_PARALLEL_KEYS: usize = 4096;
+
+/// Resolve `--threads`, where 0 means "all available CPUs".
+fn worker_count(requested: usize) -> usize {
+    if requested == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        requested
+    }
+}
+
+/// Split `len` items into at most `workers` contiguous, near-equal ranges.
+fn chunk_ranges(len: usize, workers: usize) -> Vec<std::ops::Range<usize>> {
+    let workers = workers.max(1).min(len.max(1));
+    let base = len / workers;
+    let remainder = len % workers;
+    let mut ranges = Vec::with_capacity(workers);
+    let mut start = 0;
+    for worker in 0..workers {
+        let take = base + usize::from(worker < remainder);
+        ranges.push(start..start + take);
+        start += take;
+    }
+    ranges
+}
+
+/// Map `summarize` over disjoint contiguous slices of `keys` on `workers`
+/// threads and merge the results in slice order.
+///
+/// Because each slice is a contiguous ascending run of keys and
+/// `KVmerStats::merge` appends records in order, the merged result is
+/// byte-identical to calling `summarize` on all of `keys` at once.
+fn summarize_parallel<F>(keys: &[u64], workers: usize, summarize: F) -> KVmerStats
+where
+    F: Fn(&[u64]) -> KVmerStats + Sync,
+{
+    let ranges = chunk_ranges(keys.len(), workers);
+    let mut shards: Vec<KVmerStats> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranges
+            .iter()
+            .map(|range| {
+                let summarize = &summarize;
+                let slice = &keys[range.clone()];
+                scope.spawn(move || summarize(slice))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("summary worker panicked"))
+            .collect()
+    });
+
+    merge_shards(&mut shards)
+}
+
+/// Merge shards in order, consuming the first as the accumulator.
+fn merge_shards(shards: &mut Vec<KVmerStats>) -> KVmerStats {
+    let mut shards = std::mem::take(shards);
+    let mut accumulator = shards.remove(0);
+    for mut shard in shards {
+        accumulator.merge(&mut shard);
+    }
+    accumulator
+}
+
+/// Build the training set from disjoint contiguous key ranges on `workers`
+/// threads, merging the shards in range order.
+fn build_training_set_parallel(
+    sketch: &KVmerSet,
+    stats: &KVmerStats,
+    keys: &[u64],
+    consensus_of: &HashMap<u64, u64>,
+    bidirectional: bool,
+    workers: usize,
+) -> TrainingSet {
+    let ranges = chunk_ranges(keys.len(), workers);
+    let mut shards: Vec<TrainingSet> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranges
+            .iter()
+            .map(|range| {
+                let slice = &keys[range.clone()];
+                let (k, v) = (stats.k, stats.v);
+                scope.spawn(move || {
+                    build_training_set_for_keys(sketch, slice, consensus_of, k, v, bidirectional)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("training worker panicked"))
+            .collect()
+    });
+
+    let mut shards = std::mem::take(&mut shards);
+    let mut accumulator = shards.remove(0);
+    for shard in shards {
+        accumulator.merge(shard);
+    }
+    accumulator
 }
 
 /* ------------------------------------------------------------------ */
@@ -560,6 +693,8 @@ struct TrainingSet {
     trials: Vec<f64>,
     /// `cell_key` -> cell index.
     lookup: HashMap<u64, usize>,
+    /// `cell_key` of each cell, indexed by cell index.
+    keys: Vec<u64>,
     /// Design-matrix columns of each cell.
     columns: Vec<Vec<usize>>,
     /// Reusable buffer for building a cell's column vector, so that the hot path
@@ -574,6 +709,7 @@ impl TrainingSet {
             errors: Vec::new(),
             trials: Vec::new(),
             lookup: HashMap::new(),
+            keys: Vec::new(),
             columns: Vec::new(),
             scratch: Vec::with_capacity(8),
         }
@@ -594,6 +730,7 @@ impl TrainingSet {
             None => {
                 let cell = self.errors.len();
                 self.lookup.insert(context.cell_key(), cell);
+                self.keys.push(context.cell_key());
                 self.errors.push(0.0);
                 self.trials.push(0.0);
                 self.scratch.clear();
@@ -605,6 +742,32 @@ impl TrainingSet {
         };
         self.trials[cell] += trials;
         self.errors[cell] += errors;
+    }
+
+    /// Fold another shard's cells into this one.
+    ///
+    /// Cells are matched by [`BaseContext::cell_key`], so shards produced from
+    /// disjoint key ranges combine into exactly the counts a single-threaded
+    /// pass would have produced. Error and trial counts are accumulated in
+    /// floating point, so the sum is order-independent up to rounding.
+    fn merge(&mut self, other: TrainingSet) {
+        for cell in 0..other.errors.len() {
+            let key = other.keys[cell];
+            let target = match self.lookup.get(&key) {
+                Some(&target) => target,
+                None => {
+                    let target = self.errors.len();
+                    self.lookup.insert(key, target);
+                    self.keys.push(key);
+                    self.errors.push(0.0);
+                    self.trials.push(0.0);
+                    self.columns.push(other.columns[cell].clone());
+                    target
+                }
+            };
+            self.errors[target] += other.errors[cell];
+            self.trials[target] += other.trials[cell];
+        }
     }
 
     fn total_trials(&self) -> f64 {
@@ -896,25 +1059,44 @@ fn logit(p: f64) -> f64 {
 /* Training from the sketch                                            */
 /* ------------------------------------------------------------------ */
 
+/// Build the training set from `selected` indices into the `stats` arrays.
 fn build_training_set(
     sketch: &KVmerSet,
-    stats: &crate::kvmer::KVmerStats,
+    stats: &KVmerStats,
     inliers: Option<&[usize]>,
     bidirectional: bool,
 ) -> TrainingSet {
-    let k = stats.k as usize;
-    let v = stats.v as usize;
+    let selected: Vec<u64> = match inliers {
+        Some(indices) => indices.iter().map(|&i| stats.keys[i]).collect(),
+        None => stats.keys.clone(),
+    };
+    let consensus_of: HashMap<u64, u64> = stats
+        .keys
+        .iter()
+        .copied()
+        .zip(stats.consensus_values.iter().copied())
+        .collect();
+    build_training_set_for_keys(sketch, &selected, &consensus_of, stats.k, stats.v, bidirectional)
+}
+
+/// Build the training set for a slice of keys, which must be in ascending order
+/// and disjoint from any other slice passed to this function for the same run.
+fn build_training_set_for_keys(
+    sketch: &KVmerSet,
+    keys: &[u64],
+    consensus_of: &HashMap<u64, u64>,
+    k: u8,
+    v: u8,
+    bidirectional: bool,
+) -> TrainingSet {
+    let (k, v) = (k as usize, v as usize);
     let mut training = TrainingSet::new();
     let mut observations: Vec<(BaseContext, bool)> = Vec::with_capacity(v);
 
-    let selected: Vec<usize> = match inliers {
-        Some(indices) => indices.to_vec(),
-        None => (0..stats.keys.len()).collect(),
-    };
-
-    for &index in &selected {
-        let key = stats.keys[index];
-        let consensus = stats.consensus_values[index];
+    for &key in keys {
+        let Some(&consensus) = consensus_of.get(&key) else {
+            continue;
+        };
         let Some(value_map) = sketch.key_value_qual_map.get(&key) else {
             continue;
         };
@@ -967,6 +1149,284 @@ fn assign(
         columns.clear();
         context.write_columns(columns, layout);
         out.push(quality_byte(model.predict_columns(columns), args));
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Reading, scoring and writing the output                             */
+/* ------------------------------------------------------------------ */
+
+/// Counters accumulated while writing the output.
+#[derive(Default, Clone, Copy)]
+struct ScoreCounters {
+    records: u64,
+    bases: u64,
+    predicted: u64,
+    error_sum: f64,
+}
+
+impl ScoreCounters {
+    /// Fold a chunk's counters into the running totals.
+    fn add(&mut self, other: ScoreCounters) {
+        self.records += other.records;
+        self.bases += other.bases;
+        self.predicted += other.predicted;
+        self.error_sum += other.error_sum;
+    }
+
+    /// Expected error rate over the predicted bases.
+    fn mean_error(&self) -> f64 {
+        if self.predicted > 0 {
+            self.error_sum / self.predicted as f64
+        } else {
+            f64::NAN
+        }
+    }
+}
+
+/// One record ready to be written, with its qualities already predicted.
+struct ScoredRecord {
+    id: Vec<u8>,
+    sequence: Vec<u8>,
+    qualities: Vec<u8>,
+}
+
+impl ScoredRecord {
+    /// Append this record as FASTQ.
+    fn write_to(&self, writer: &mut impl Write) -> io::Result<()> {
+        writer.write_all(b"@")?;
+        writer.write_all(&self.id)?;
+        writer.write_all(b"\n")?;
+        writer.write_all(&self.sequence)?;
+        writer.write_all(b"\n+\n")?;
+        writer.write_all(&self.qualities)?;
+        writer.write_all(b"\n")
+    }
+
+    fn counters(&self) -> ScoreCounters {
+        let mut counters = ScoreCounters {
+            records: 1,
+            bases: self.sequence.len() as u64,
+            ..Default::default()
+        };
+        for (index, &quality) in self.qualities.iter().enumerate() {
+            if base_level(self.sequence[index]) != BASE_LEVELS - 1 {
+                counters.predicted += 1;
+                counters.error_sum += 10f64.powf(-((quality - 33) as f64) / 10.0);
+            }
+        }
+        counters
+    }
+}
+
+/// Validate a record and predict the qualities of all of its bases.
+fn score_record(
+    sequence: Vec<u8>,
+    id: Vec<u8>,
+    model: &LogisticModel,
+    layout: &FeatureLayout,
+    args: &AssignQualitiesArgs,
+    qualities: &mut Vec<u8>,
+    columns: &mut Vec<usize>,
+) -> Result<ScoredRecord> {
+    ensure!(!sequence.is_empty(), "Empty input record is not supported");
+    ensure!(
+        sequence.iter().all(|b| b.is_ascii_graphic()),
+        "Sequence contains non-printable or non-ASCII characters"
+    );
+    assign(&sequence, model, layout, args, qualities, columns);
+    Ok(ScoredRecord {
+        id,
+        sequence,
+        qualities: qualities.clone(),
+    })
+}
+
+/// Single-threaded read -> score -> write loop.
+fn score_sequential(
+    args: &AssignQualitiesArgs,
+    model: &LogisticModel,
+    layout: &FeatureLayout,
+    writer: &mut impl Write,
+) -> Result<ScoreCounters> {
+    let mut fasta = parse_fastx_file(&args.fasta).context("Cannot open FASTA/FASTQ input")?;
+    let mut counters = ScoreCounters::default();
+    let mut qualities = Vec::new();
+    let mut columns = Vec::with_capacity(8);
+    while let Some(record) = fasta.next() {
+        let record = record.context("Invalid FASTA/FASTQ record")?;
+        let scored = score_record(
+            record.seq().into_owned(),
+            record.id().to_vec(),
+            model,
+            layout,
+            args,
+            &mut qualities,
+            &mut columns,
+        )?;
+        scored.write_to(writer)?;
+        counters.add(scored.counters());
+    }
+    Ok(counters)
+}
+
+/// Number of records handed to a worker in one batch. Batching keeps the
+/// channel traffic low relative to the per-record work.
+const RECORDS_PER_BATCH: usize = 512;
+
+/// Multi-threaded read -> score -> write loop.
+///
+/// A dedicated reader thread parses records and hands out ordered batches;
+/// workers score whole batches; the main thread writes batch results in batch
+/// order, so the output is byte-identical to the sequential path. Records are
+/// parsed one at a time because multi-line FASTA records cannot be split safely
+/// without re-parsing.
+fn score_parallel(
+    args: &AssignQualitiesArgs,
+    model: &LogisticModel,
+    layout: &FeatureLayout,
+    workers: usize,
+    writer: &mut impl Write,
+) -> Result<ScoreCounters> {
+    use crossbeam_channel::bounded;
+    use std::collections::BTreeMap;
+
+    type Batch = (usize, Vec<(Vec<u8>, Vec<u8>)>);
+    type Outcome = Result<(usize, Vec<ScoredRecord>)>;
+
+    let (work_tx, work_rx) = bounded::<Result<Batch>>(workers * 2);
+    let (result_tx, result_rx) = bounded::<Outcome>(workers * 2);
+    let fasta_path = args.fasta.clone();
+
+    let (counters, parse_error) = std::thread::scope(|scope| -> (ScoreCounters, Option<anyhow::Error>) {
+        let mut counters = ScoreCounters::default();
+
+        // Reader: parse the input and hand out ordered batches.
+        let work_tx = work_tx;
+        let reader = scope.spawn(move || -> Option<anyhow::Error> {
+            let mut fasta = match parse_fastx_file(&fasta_path) {
+                Ok(fasta) => fasta,
+                Err(e) => return Some(anyhow::Error::from(e).context("Cannot open FASTA/FASTQ input")),
+            };
+            let mut batch = Vec::with_capacity(RECORDS_PER_BATCH);
+            let mut index = 0usize;
+            loop {
+                match fasta.next() {
+                    Some(Ok(record)) => {
+                        batch.push((record.id().to_vec(), record.seq().into_owned()));
+                        if batch.len() == RECORDS_PER_BATCH {
+                            let payload = (index, std::mem::take(&mut batch));
+                            index += 1;
+                            if work_tx.send(Ok(payload)).is_err() {
+                                return None;
+                            }
+                        }
+                    }
+                    Some(Err(e)) => {
+                        let _ = work_tx.send(Err(anyhow::Error::from(e).context("Invalid FASTA/FASTQ record")));
+                        return None;
+                    }
+                    None => break,
+                }
+            }
+            if !batch.is_empty() {
+                let _ = work_tx.send(Ok((index, batch)));
+            }
+            None
+        });
+
+        // Workers: score each batch they receive.
+        let mut worker_handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let work_rx = work_rx.clone();
+            let result_tx = result_tx.clone();
+            worker_handles.push(scope.spawn(move || {
+                let mut qualities = Vec::new();
+                let mut columns = Vec::with_capacity(8);
+                while let Ok(payload) = work_rx.recv() {
+                    let (index, records) = match payload {
+                        Ok(payload) => payload,
+                        Err(e) => {
+                            let _ = result_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let mut scored = Vec::with_capacity(records.len());
+                    for (id, sequence) in records {
+                        match score_record(
+                            sequence,
+                            id,
+                            model,
+                            layout,
+                            args,
+                            &mut qualities,
+                            &mut columns,
+                        ) {
+                            Ok(record) => scored.push(record),
+                            Err(e) => {
+                                let _ = result_tx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+                    if result_tx.send(Ok((index, scored))).is_err() {
+                        return;
+                    }
+                }
+            }));
+        }
+        // The main thread neither produces work nor consumes work items.
+        drop(work_rx);
+        drop(result_tx);
+
+        // Writer: consume batches and emit them in index order.
+        //
+        // On the first failure the results are drained and discarded rather than
+        // abandoned. Abandoning them would leave the workers blocked on the
+        // bounded result channel, which would in turn leave the reader blocked
+        // on the (also bounded) work channel, deadlocking the whole pipeline.
+        let mut pending: BTreeMap<usize, Vec<ScoredRecord>> = BTreeMap::new();
+        let mut next_batch = 0usize;
+        let mut failure: Option<anyhow::Error> = None;
+        while let Ok(outcome) = result_rx.recv() {
+            match outcome {
+                Ok((index, scored)) => {
+                    if failure.is_some() {
+                        continue;
+                    }
+                    pending.insert(index, scored);
+                    while let Some(records) = pending.remove(&next_batch) {
+                        for record in records {
+                            if let Err(e) = record.write_to(writer) {
+                                failure = Some(anyhow::Error::from(e));
+                                pending.clear();
+                                break;
+                            }
+                            counters.add(record.counters());
+                        }
+                        if failure.is_some() {
+                            break;
+                        }
+                        next_batch += 1;
+                    }
+                }
+                Err(e) => {
+                    failure.get_or_insert(e);
+                    pending.clear();
+                }
+            }
+        }
+
+        let read_error = reader.join().expect("reader thread panicked");
+        for handle in worker_handles {
+            handle.join().expect("scoring worker panicked");
+        }
+        (counters, read_error.or(failure))
+    });
+
+    match parse_error {
+        Some(error) => Err(error),
+        None => Ok(counters),
     }
 }
 
@@ -1027,7 +1487,10 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
     let lower_bound = args
         .lower_bound
         .unwrap_or(if args.reference.is_some() { 0 } else { 10 });
-    let stats = match &args.reference {
+
+    // Load the optional reference once: it is needed both for the consensus and,
+    // in reference mode, for choosing which keys to summarize.
+    let reference_set = match &args.reference {
         Some(reference) => {
             ensure!(
                 Path::new(reference).exists(),
@@ -1042,9 +1505,35 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
                 "No keys could be read from the reference '{}'",
                 reference
             );
-            sketch.get_stats_with_reference(lower_bound, &reference_set)
+            Some(reference_set)
         }
-        None => sketch.get_stats(lower_bound),
+        None => None,
+    };
+
+    // Summarization is the dominant cost on large sketches, so it is split
+    // across threads by key range. The ranges are ascending, and each shard is
+    // merged in order, so the result is identical to a single-threaded pass.
+    let summarize_keys = match &reference_set {
+        // Reference mode iterates the reference's keys.
+        Some(reference_set) => reference_set.sorted_keys(),
+        None => sketch.sorted_keys(),
+    };
+    let workers = if summarize_keys.len() < MIN_PARALLEL_KEYS {
+        1
+    } else {
+        worker_count(args.threads)
+    };
+    info!(
+        "Summarizing {} keys using {workers} thread(s).",
+        summarize_keys.len()
+    );
+    let stats = match &reference_set {
+        Some(reference_set) => summarize_parallel(&summarize_keys, workers, |slice| {
+            sketch.get_stats_with_reference_range(lower_bound, reference_set, slice)
+        }),
+        None => summarize_parallel(&summarize_keys, workers, |slice| {
+            sketch.get_stats_range(lower_bound, slice)
+        }),
     };
     info!(
         "Sketch summarized: {} keys available for training (coverage filter: total count > {}, consensus from {}).",
@@ -1079,7 +1568,29 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
         log::warn!("If a reference is provided, --use-all is recommended.");
     }
 
-    let training = build_training_set(&sketch, &stats, inliers.as_deref(), bidirectional);
+    // Training is also split by key range; shards are folded together by cell key.
+    let training_keys: Vec<u64> = match inliers.as_deref() {
+        Some(indices) => indices.iter().map(|&i| stats.keys[i]).collect(),
+        None => stats.keys.clone(),
+    };
+    let consensus_of: HashMap<u64, u64> = stats
+        .keys
+        .iter()
+        .copied()
+        .zip(stats.consensus_values.iter().copied())
+        .collect();
+    let training = if training_keys.len() < MIN_PARALLEL_KEYS {
+        build_training_set(&sketch, &stats, inliers.as_deref(), bidirectional)
+    } else {
+        build_training_set_parallel(
+            &sketch,
+            &stats,
+            &training_keys,
+            &consensus_of,
+            bidirectional,
+            worker_count(args.threads),
+        )
+    };
     info!(
         "Training set: {} observations in {} feature cells ({} errors, global error rate {:.3e}).",
         training.total_trials() as u64,
@@ -1100,8 +1611,6 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
     );
 
     let layout = FeatureLayout::new();
-    let mut fasta = parse_fastx_file(&args.fasta).context("Cannot open FASTA/FASTQ input")?;
-
     let sink: Box<dyn Write> = match &output {
         Some(path) => Box::new(
             OpenOptions::new()
@@ -1114,54 +1623,21 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
     };
     let mut writer = BufWriter::new(sink);
 
-    let mut qualities: Vec<u8> = Vec::new();
-    let mut columns: Vec<usize> = Vec::with_capacity(8);
-    let (mut records, mut bases, mut predicted, mut error_sum) = (0u64, 0u64, 0u64, 0.0f64);
-    while let Some(record) = fasta.next() {
-        let record = record.context("Invalid FASTA/FASTQ record")?;
-        let sequence = record.seq();
-        if sequence.is_empty() {
-            bail!("Empty input record is not supported");
-        }
-        ensure!(
-            sequence.iter().all(|b| b.is_ascii_graphic()),
-            "Sequence contains non-printable or non-ASCII characters"
-        );
-        assign(
-            &sequence,
-            &model,
-            &layout,
-            &args,
-            &mut qualities,
-            &mut columns,
-        );
-        writer.write_all(b"@")?;
-        writer.write_all(record.id())?;
-        writer.write_all(b"\n")?;
-        writer.write_all(&sequence)?;
-        writer.write_all(b"\n+\n")?;
-        writer.write_all(&qualities)?;
-        writer.write_all(b"\n")?;
-
-        records += 1;
-        bases += sequence.len() as u64;
-        for (index, &q) in qualities.iter().enumerate() {
-            if base_level(sequence[index]) != BASE_LEVELS - 1 {
-                predicted += 1;
-                error_sum += 10f64.powf(-((q - 33) as f64) / 10.0);
-            }
-        }
-    }
+    let prediction_threads = worker_count(args.threads);
+    let counters = if prediction_threads > 1 {
+        score_parallel(&args, &model, &layout, prediction_threads, &mut writer)?
+    } else {
+        score_sequential(&args, &model, &layout, &mut writer)?
+    };
     writer.flush()?;
 
-    let mean_error = if predicted > 0 {
-        error_sum / predicted as f64
-    } else {
-        f64::NAN
-    };
     eprintln!(
-        "Processed {records} records; predicted {predicted}/{bases} bases (mean predicted error rate {mean_error:.3e}; {} ambiguous/fallback)",
-        bases - predicted
+        "Processed {} records; predicted {}/{} bases (mean predicted error rate {:.3e}; {} ambiguous/fallback)",
+        counters.records,
+        counters.predicted,
+        counters.bases,
+        counters.mean_error(),
+        counters.bases - counters.predicted
     );
     Ok(())
 }
@@ -1193,6 +1669,7 @@ mod tests {
             output: String::from("-"),
             lower_bound: Some(10),
             reference: None,
+            threads: 1,
             outlier_threshold: 1e-12,
             use_all: false,
             ridge: 1e-4,
@@ -1421,6 +1898,218 @@ mod tests {
         assert!(!observations[0].1);
         assert!(!observations[1].1);
         assert!(observations[2].1);
+    }
+
+    fn context_of(base: usize) -> BaseContext {
+        BaseContext {
+            base,
+            prev_base: 0,
+            next_base: 0,
+            homopolymer: 1,
+            read_length: 150,
+            pos_from_start: 10,
+            pos_from_end: 139,
+            gc_content: 50,
+        }
+    }
+
+    #[test]
+    fn chunk_ranges_partition_exactly() {
+        for (len, workers) in [(0usize, 4usize), (1, 8), (7, 3), (100, 7), (100, 1), (10, 10), (10, 3)] {
+            let ranges = chunk_ranges(len, workers);
+            assert!(!ranges.is_empty() && ranges.len() <= workers.max(1));
+            // Contiguous, ascending, no gaps, no overlaps.
+            let mut expected_start = 0;
+            for range in &ranges {
+                assert_eq!(range.start, expected_start, "len {len} workers {workers}");
+                assert!(range.end >= range.start);
+                expected_start = range.end;
+            }
+            assert_eq!(expected_start, len, "len {len} workers {workers}");
+        }
+    }
+
+    #[test]
+    fn training_shards_merge_to_the_single_threaded_result() {
+        // The whole point of sharding: splitting by key range and merging by cell
+        // key must reproduce the one-shot counts exactly.
+        let keys: Vec<u64> = (0..64).collect();
+        let consensus: HashMap<u64, u64> = keys.iter().map(|&key| (key, key)).collect();
+        let contexts: Vec<(u64, BaseContext, bool)> = keys
+            .iter()
+            .flat_map(|&key| {
+                let is_error = key % 5 == 0;
+                // Several keys share each cell, so merging genuinely has to add.
+                (0..3).map(move |_| (key, context_of((key % 4) as usize), is_error))
+            })
+            .collect();
+
+        let mut single = TrainingSet::new();
+        for (_, context, is_error) in &contexts {
+            single.add(*context, *is_error);
+        }
+
+        // Build shards over disjoint key ranges, as `build_training_set_parallel`
+        // does, and merge them in order.
+        let ranges = chunk_ranges(keys.len(), 7);
+        let mut shards: Vec<TrainingSet> = ranges
+            .iter()
+            .map(|range| {
+                let mut shard = TrainingSet::new();
+                for &key in &keys[range.clone()] {
+                    for (context_key, context, is_error) in &contexts {
+                        if *context_key == key {
+                            shard.add(*context, *is_error);
+                        }
+                    }
+                }
+                shard
+            })
+            .collect();
+        let mut all_shards = std::mem::take(&mut shards);
+        let mut merged = all_shards.remove(0);
+        for shard in all_shards {
+            merged.merge(shard);
+        }
+
+        assert_eq!(merged.num_cells(), single.num_cells());
+        assert_eq!(merged.total_trials(), single.total_trials());
+        assert_eq!(merged.total_errors(), single.total_errors());
+        // Cell ordering may differ between one-shot and sharded construction, so
+        // compare the per-cell counts through the shared cell keys.
+        let by_key = |set: &TrainingSet| -> HashMap<u64, (f64, f64)> {
+            (0..set.num_cells())
+                .map(|cell| (set.keys[cell], (set.errors[cell], set.trials[cell])))
+                .collect()
+        };
+        // `consensus` is used only to make the key set explicit.
+        assert_eq!(consensus.len(), keys.len());
+        assert_eq!(by_key(&merged), by_key(&single));
+    }
+
+    #[test]
+    fn summary_shards_merge_in_key_order() {
+        // Merge must be order-preserving: the inference code indexes per-key
+        // vectors positionally, so appending shards in ascending key order has to
+        // reproduce the one-shot ordering.
+        let mut sketch = KVmerSet::new(2, 2, false);
+        let values = [0b0000u64, 0b0101, 0b1010, 0b1111];
+        for (i, key) in (0..16u64).enumerate() {
+            let value = values[i % values.len()];
+            sketch.key_value_qual_map.insert(
+                key,
+                HashMap::from([(
+                    value,
+                    vec![ValueInfo {
+                        qual: None,
+                        start_index: 4,
+                        dist_to_read_end: 4,
+                        is_forward: true,
+                        gc_content: 50,
+                    }],
+                )]),
+            );
+        }
+        let all = sketch.sorted_keys();
+        let single = sketch.get_stats(0);
+
+        let ranges = chunk_ranges(all.len(), 5);
+        let mut merged = sketch.get_stats_range(0, &all[ranges[0].clone()]);
+        for range in &ranges[1..] {
+            let mut shard = sketch.get_stats_range(0, &all[range.clone()]);
+            merged.merge(&mut shard);
+        }
+
+        assert_eq!(merged.keys, single.keys);
+        assert_eq!(merged.consensus_values, single.consensus_values);
+        assert_eq!(
+            merged.kvmer_summary.key_strings,
+            single.kvmer_summary.key_strings
+        );
+        assert_eq!(
+            merged.kvmer_summary.consensus_counts,
+            single.kvmer_summary.consensus_counts
+        );
+        assert_eq!(
+            merged.kvmer_summary.total_counts,
+            single.kvmer_summary.total_counts
+        );
+        assert_eq!(
+            merged.kvmer_summary.consensus_up_to_v_counts,
+            single.kvmer_summary.consensus_up_to_v_counts
+        );
+        assert_eq!(
+            merged.error_spectrum.error_counts,
+            single.error_spectrum.error_counts
+        );
+        assert_eq!(
+            merged.read_position_summary.correct_from_start_per_key,
+            single.read_position_summary.correct_from_start_per_key
+        );
+    }
+
+    #[test]
+    fn scoring_is_independent_of_thread_count() {
+        // End-to-end determinism: the same input must produce byte-identical
+        // output for any `--threads`, including forcing the parallel path on a
+        // tiny input.
+        let dir = std::env::temp_dir().join(format!("skiver-aq-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("reads.fasta");
+        let sketch_path = dir.join("reads.kvmer");
+        let build = |threads: usize, name: &str| {
+            let out = dir.join(name);
+            let args = AssignQualitiesArgs {
+                sketch: sketch_path.clone(),
+                fasta: input.clone(),
+                output: out.to_string_lossy().into_owned(),
+                lower_bound: Some(1),
+                reference: None,
+                threads,
+                outlier_threshold: 1e-12,
+                use_all: true,
+                ridge: 1e-4,
+                max_iter: 50,
+                prior: 2.0,
+                fallback_q: 0,
+                max_q: 40,
+                min_q: 0.0,
+            };
+            run(args).expect("assign-qualities failed");
+            std::fs::read(&out).unwrap()
+        };
+
+        // Build a small but non-trivial read set from a random-ish template.
+        let template: Vec<u8> = (0..2000)
+            .map(|i| b"ACGT"[(i * 7 + i / 13) % 4])
+            .collect();
+        let mut fasta = String::new();
+        for read in 0..40 {
+            let start = (read * 17) % (template.len() - 160);
+            let sequence: Vec<u8> = template[start..start + 150].to_vec();
+            fasta.push_str(&format!(">r{read}\n{}\n", String::from_utf8(sequence).unwrap()));
+        }
+        std::fs::write(&input, fasta).unwrap();
+        let mut sketch = KVmerSet::new(5, 5, true);
+        sketch.add_file_to_kvmer_set_with_threads(
+            input.to_str().unwrap(),
+            1,
+            0,
+            0,
+            1,
+        );
+        assert!(!sketch.key_value_qual_map.is_empty());
+        let mut writer = std::fs::File::create(&sketch_path).unwrap();
+        bincode::serialize_into(&mut writer, &sketch).unwrap();
+        drop(writer);
+
+        let single = build(1, "out1.fastq");
+        let many = build(6, "out6.fastq");
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            single, many,
+            "output differs between 1 and 6 threads"
+        );
     }
 
     #[test]
