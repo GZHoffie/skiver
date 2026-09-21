@@ -77,7 +77,19 @@ Instead of covering every base with the exact (*k*, *v*)-mer context that witnes
 
 Because none of the predictors requires knowing the consensus base, arbitrary reads can be scored, including contexts the sketch has never seen. Existing quality scores in the input are ignored.
 
-Notable options: `--lower-bound` and `--use-all` control which sketch keys train the model, `--ridge` and `--prior` control how strongly predictions are shrunk toward the global error rate, and `--fallback-q` sets the score used for ambiguous bases.
+Notable options: `--lower-bound`, `--use-all` and `--reference` control which sketch keys train the model, `--ridge` and `--prior` control how strongly predictions are shrunk toward the global error rate, and `--fallback-q` sets the score used for ambiguous bases.
+
+### Assigning qualities to error-corrected reads
+
+By default the consensus of each key is the *most frequent* value observed in the reads. For **error-corrected** input this can be misleading: a systematic correction (for example a collapsed homopolymer) can make the corrected — and therefore wrong — base the most abundant one, which drives the estimated error rate towards zero.
+
+Supplying a reference defines the consensus from the reference instead, and `--use-all` skips the outlier filter (mirroring `skiver analyze`):
+
+```bash
+skiver assign-qualities -s reads.kvmer -f corrected.fasta -r reference.fasta --use-all -o corrected.fastq
+```
+
+As in `skiver analyze`, `--lower-bound` defaults to 0 when a reference is given (and to 10 otherwise), and a warning is emitted if a reference is supplied without `--use-all`, since the Binomial outlier filter tends to discard exactly the low-consensus keys that error-corrected input produces.
 
 For the full set of available options, use the help function,
 

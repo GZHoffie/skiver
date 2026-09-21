@@ -16,6 +16,21 @@
 //! 1. The sketch is summarized (`KVmerSet::get_stats`) to obtain a consensus
 //!    value for every key, and the existing iterative Binomial outlier filter
 //!    is applied so that only reliable keys are used for training.
+//!
+//!    Two knobs mirror `skiver analyze` and matter in practice:
+//!
+//!    * `--reference` defines the consensus of each key from a reference instead
+//!      of from the most frequent value in the reads. This is the recommended
+//!      mode for **error-corrected** input: a systematic correction (say a
+//!      collapsed homopolymer) can make the corrected — and therefore wrong —
+//!      base the most abundant one, which biases the estimated error rate
+//!      towards zero.
+//!    * `--use-all` skips the outlier filter. Error-corrected data produces
+//!      exactly the low-consensus keys that the Binomial filter discards, so a
+//!      reference is normally paired with `--use-all`.
+//!      As in `analyze`, `--lower-bound` defaults to 0 with a reference and to
+//!      10 otherwise, and a warning is emitted when a reference is given
+//!      without `--use-all`.
 //! 2. Every base of every sketched value becomes a labelled `(correct | error)`
 //!    observation. Errors are attributed with the same "hazard" convention used
 //!    by the rest of skiver: scanning a value against its consensus stops at the
@@ -63,7 +78,7 @@ use needletail::parse_fastx_file;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
 #[clap(
@@ -76,6 +91,9 @@ use std::path::PathBuf;
                   (predictors: read position, read length, observed base, neighbouring bases,\n\
                   homopolymer length and read GC content) and is then used to predict the error rate\n\
                   of every base of the input.\n\
+                  The consensus is taken from the most frequent value of each key, or from an optional\n\
+                  reference ('-r'). For error-corrected input, supplying a reference and --use-all is\n\
+                  recommended, as it mirrors `skiver analyze`.\n\
                   Predicted error rates are model estimates, not measured agreements."
 )]
 pub struct AssignQualitiesArgs {
@@ -107,11 +125,18 @@ pub struct AssignQualitiesArgs {
     #[clap(
         short = 'l',
         long,
-        default_value_t = 10,
         help_heading = "MODEL",
-        help = "Minimum total count required for a key to be used for training the error-rate model."
+        help = "Minimum total count required for a key to be used for training the error-rate model. Default: 0 when a reference ('-r') is provided, 10 otherwise."
     )]
-    pub lower_bound: u32,
+    pub lower_bound: Option<u32>,
+
+    #[clap(
+        short = 'r',
+        long = "reference",
+        help_heading = "MODEL",
+        help = "Reference FASTA/FASTQ used to define the consensus value of each key. This is the recommended mode for error-corrected FASTA input, where the most frequent value following a key is frequently the corrected (i.e. most abundant) one rather than the erroneous one. Reference keys with more than one value are skipped. As in `analyze`, --use-all is recommended together with a reference."
+    )]
+    pub reference: Option<String>,
 
     #[clap(
         short = 'e',
@@ -125,7 +150,7 @@ pub struct AssignQualitiesArgs {
     #[clap(
         long = "use-all",
         help_heading = "MODEL",
-        help = "Do not exclude outlier keys before training."
+        help = "Do not discard unreliable keys before training. Recommended when a reference ('-r') is provided, because error-corrected input often has low consensus counts that the filter would discard."
     )]
     pub use_all: bool,
 
@@ -996,18 +1021,50 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
         ignore_largest_t: 2,
         ..Default::default()
     });
-    let stats = sketch.get_stats(args.lower_bound);
+
+    // Following `skiver analyze`: a reference makes the coverage filter
+    // unnecessary, so the default lower bound drops to 0.
+    let lower_bound = args
+        .lower_bound
+        .unwrap_or(if args.reference.is_some() { 0 } else { 10 });
+    let stats = match &args.reference {
+        Some(reference) => {
+            ensure!(
+                Path::new(reference).exists(),
+                "Reference file '{}' does not exist",
+                reference
+            );
+            info!("Loading reference file: {reference}");
+            let mut reference_set = KVmerSet::new(k as u8, v as u8, true);
+            reference_set.add_file_to_kvmer_set_with_threads(reference, 1, 0, 0, 1);
+            ensure!(
+                !reference_set.key_value_qual_map.is_empty(),
+                "No keys could be read from the reference '{}'",
+                reference
+            );
+            sketch.get_stats_with_reference(lower_bound, &reference_set)
+        }
+        None => sketch.get_stats(lower_bound),
+    };
     info!(
-        "Sketch summarized: {} keys pass the coverage filter (total count > {}).",
+        "Sketch summarized: {} keys available for training (coverage filter: total count > {}, consensus from {}).",
         stats.keys.len(),
-        args.lower_bound
+        lower_bound,
+        if args.reference.is_some() {
+            "reference"
+        } else {
+            "most frequent value"
+        }
     );
     ensure!(
         !stats.keys.is_empty(),
         "No keys passed the coverage filter (--lower-bound {}); cannot train a model",
-        args.lower_bound
+        lower_bound
     );
 
+    // Mirrors `skiver analyze`: `--use-all` skips the outlier filter, and a
+    // reference simply makes skipping it advisable (error-corrected input
+    // routinely has low consensus counts that the filter would discard).
     let inliers = if args.use_all {
         None
     } else {
@@ -1018,6 +1075,9 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
         );
         Some(inliers)
     };
+    if args.reference.is_some() && !args.use_all {
+        log::warn!("If a reference is provided, --use-all is recommended.");
+    }
 
     let training = build_training_set(&sketch, &stats, inliers.as_deref(), bidirectional);
     info!(
@@ -1131,7 +1191,8 @@ mod tests {
             sketch: PathBuf::new(),
             fasta: PathBuf::new(),
             output: String::from("-"),
-            lower_bound: 10,
+            lower_bound: Some(10),
+            reference: None,
             outlier_threshold: 1e-12,
             use_all: false,
             ridge: 1e-4,
@@ -1360,6 +1421,66 @@ mod tests {
         assert!(!observations[0].1);
         assert!(!observations[1].1);
         assert!(observations[2].1);
+    }
+
+    #[test]
+    fn reference_consensus_overrides_the_most_frequent_value() {
+        use crate::utils::_get_neighbors;
+        use std::collections::HashMap as Map;
+
+        // Choose two 2-mers that share their first base, differ in their last
+        // base, and are not their own one-edit neighbour (such values are
+        // skipped by `KVmerSummary::update`).
+        let usable: Vec<u64> = (0..16u64)
+            .filter(|value| !_get_neighbors(*value, 2, false).contains_key(value))
+            .collect();
+        let (wrong, right) = usable
+            .iter()
+            .flat_map(|&a| usable.iter().map(move |&b| (a, b)))
+            .find(|(a, b)| a != b && a >> 2 == b >> 2 && a & 0b11 != b & 0b11)
+            .expect("no suitable 2-mer pair");
+
+        let k = 2usize;
+        let v = 2usize;
+        let info = |is_forward: bool| ValueInfo {
+            qual: None,
+            start_index: if is_forward { 4 } else { 2 },
+            dist_to_read_end: if is_forward { 4 } else { 6 },
+            is_forward,
+            gc_content: 50,
+        };
+        let key: u64 = 0; // AA
+        let mut value_map: Map<u64, Vec<ValueInfo>> = Map::new();
+        // The wrong value is more frequent, so it becomes the read-derived
+        // consensus.
+        value_map.insert(wrong, vec![info(true), info(true), info(true)]);
+        value_map.insert(right, vec![info(true), info(true)]);
+        let mut sketch = KVmerSet::new(k as u8, v as u8, false);
+        sketch.key_value_qual_map.insert(key, value_map);
+        let total_reads = 5.0;
+
+        // Consensus taken from the reads: the wrong value wins, so only the two
+        // reads carrying `right` contribute errors. Because the pair differs in
+        // its last base, the hazard walk always covers both positions.
+        let stats = sketch.get_stats(0);
+        assert_eq!(stats.keys.len(), 1);
+        assert_eq!(stats.consensus_values[0], wrong);
+        let read_consensus = build_training_set(&sketch, &stats, None, false);
+        assert_eq!(read_consensus.total_trials(), 2.0 * total_reads);
+        assert_eq!(read_consensus.total_errors(), 2.0);
+
+        // Consensus taken from the reference: the true value wins, so the three
+        // reads carrying `wrong` now contribute errors instead.
+        let mut reference = KVmerSet::new(k as u8, v as u8, true);
+        reference
+            .key_value_qual_map
+            .insert(key, Map::from([(right, vec![info(true)])]));
+        let stats = sketch.get_stats_with_reference(0, &reference);
+        assert_eq!(stats.keys.len(), 1);
+        assert_eq!(stats.consensus_values[0], right);
+        let ref_consensus = build_training_set(&sketch, &stats, None, false);
+        assert_eq!(ref_consensus.total_trials(), 2.0 * total_reads);
+        assert_eq!(ref_consensus.total_errors(), 3.0);
     }
 
     #[test]
