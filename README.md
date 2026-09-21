@@ -93,15 +93,31 @@ skiver assign-qualities -s sequences.kvmer -f reads.fastq --gzip -o reads.recali
 
 An output path ending in `.gz` selects compression even without `--gzip`, so `-o reads.recalibrated.fastq.gz` cannot silently produce an uncompressed file. `-o -` (stdout) works in both modes, so the result can be piped or concatenated straight into another tool.
 
-The file is a normal `.gz` — `gunzip`, `zcat`, `pigz`, `samtools`, `pysam` and Python's `gzip` all read it unchanged. Internally it is written as a sequence of 4 MiB gzip members, which are compressed in parallel (`--gzip-threads`, default 0 meaning "follow `--threads`") and emitted in input order:
+The file is a normal `.gz` — `gunzip`, `zcat`, `pigz`, `samtools`, `pysam` and Python's `gzip` all read it unchanged. Internally it is written as a sequence of 4 MiB gzip members, which are compressed in parallel and emitted in input order:
 
 | option | default | meaning |
 | --- | --- | --- |
 | `-z`, `--gzip` | off | compress the output (a `.gz` output path implies it) |
 | `--gzip-level` | 6 | 1–12; 9 is the best ratio standard `gzip` reaches, 10–12 (libdeflate only) go further at much lower speed |
-| `--gzip-threads` | 0 | compression threads; 0 follows `--threads` |
+| `--gzip-threads` | 0 | compression threads; 0 means three quarters of `--threads` (as in `sketch`) |
 
-Compression is backed by [libdeflate](https://github.com/ebiggers/libdeflate), which compresses FASTQ about 1.6× faster than `flate2`'s backends at level 6 and about 3× faster at level 9 for the same ratio. On a 62 MB read set (12 cores) the default level 6 added ~0.3 s to a 7 s run, and level 12 — which took ~26 s single-threaded — took ~11 s with `--gzip-threads 8`. A single-threaded reader is unaffected: it decompresses members back to back.
+Compression is backed by [libdeflate](https://github.com/ebiggers/libdeflate), which compresses FASTQ about 1.6× faster than `flate2`'s backends at level 6 and about 3× faster at level 9 for the same ratio. A single-threaded reader is unaffected: it decompresses members back to back.
+
+Because scoring and compression overlap, they share the `--threads` budget. As in `sketch`, `--gzip-threads` defaults to three quarters of it and scoring gets the remainder:
+
+| `--threads` | compression | scoring |
+| --- | --- | --- |
+| 1 | 0 (compressed inline, no threads started) | 1 |
+| 2 | 1 | 1 |
+| 4 | 3 | 1 |
+| 8 | 6 | 2 |
+| 11 | 8 | 3 |
+| 12 | 9 | 3 |
+| 16 | 12 | 4 |
+
+`--threads` is a budget for one stage rather than a process-wide cap — the same convention `sketch` uses for its gzip decoder — so the earlier stages (sketch loading, reference loading, summarization, training) use the whole budget, since nothing is compressing while they run. An explicit `--gzip-threads` is honoured as written, so `-t 11 --gzip-threads 11` gives 11 compressors and 1 scorer. Without `--gzip` nothing is taken out of the budget and all `--threads` go to scoring, exactly as before.
+
+On a 125 MB read set (12 cores) the default level 6 added ~2.8 s to a 6.7 s run; level 12, which takes ~26 s single-threaded, took 14.4 s with the default split and 13.3 s at `-t 16`. If a run is compression-bound, raising `--threads` is the cheapest fix, since scoring has little left to do by the time the writer is saturated.
 
 The bytes written are independent of the thread counts: the same input gives the same `.gz` file whatever `--threads` and `--gzip-threads` are set to.
 

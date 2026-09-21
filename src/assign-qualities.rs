@@ -68,6 +68,28 @@
 //! The logistic fit itself is single-threaded; it is dominated by a small dense
 //! solve and is not worth parallelizing.
 //!
+//! ### How thread counts add up
+//!
+//! `--threads` is a budget for *one stage*, not a process-wide cap, which is the
+//! same convention `sketch` uses for its gzip decoder. Stages that cannot run at
+//! the same time are allowed to use the whole budget:
+//!
+//! | what is running | threads live |
+//! |---|---|
+//! | sketch loading, reference loading, summarization, training | `--threads` |
+//! | scoring, without gzip output | `--threads` |
+//! | gzip output | scoring + `--gzip-threads` |
+//!
+//! The only stages that genuinely overlap are scoring and gzip compression, and
+//! those two share the budget: `--gzip-threads` (or, when it is not given, three
+//! quarters of `--threads`, mirroring `sketch`) is taken out of `--threads` and
+//! the rest goes to scoring. So `--threads 11` with gzip output runs 8
+//! compression threads and 3 scoring threads. An explicitly given
+//! `--gzip-threads` is honoured as written, so `--gzip-threads 14` alongside
+//! `--threads 4` means 14 compressors and 1 scorer (scoring always keeps one
+//! thread). Without gzip output nothing is taken out and the whole budget goes
+//! to scoring, so the option-less behaviour is unchanged.
+//!
 //! ## Input, gzip and rapidgzip
 //!
 //! The input is parsed with `needletail::parse_fastx_file`, i.e. the same parser
@@ -91,8 +113,9 @@
 //!
 //! The output can be written gzip-compressed with `-z/--gzip`. It is written in
 //! 4 MiB independent gzip members, compressed on up to `--gzip-threads`
-//! threads (0 follows `--threads`) and emitted in input order, so the compressed
-//! bytes do not depend on the thread count. The result is an ordinary `.gz`
+//! threads (default 0, meaning three quarters of `--threads`, as in `sketch`)
+//! and emitted in input order, so the compressed bytes do not depend on the
+//! thread count. The result is an ordinary `.gz`
 //! file — a sequence of members is exactly what gzip allows — that any reader
 //! (`gunzip`, `zcat`, `samtools`, `pysam`, ...) loops over, and that a
 //! truncated copy can still be read up to the last complete member.
@@ -330,7 +353,7 @@ pub struct AssignQualitiesArgs {
         long = "gzip-threads",
         default_value_t = 0,
         help_heading = "OUTPUT",
-        help = "Number of threads used to compress the output. 0 follows --threads. Compression is block-parallel: the output is a sequence of independent gzip members, so a single-threaded reader (gunzip, zcat, samtools, pysam, ...) reads it unchanged."
+        help = "Number of threads used to compress the output. Defaults to three quarters of --threads, as in `sketch`, and those are taken out of the --threads budget, so scoring gets the rest. Compression is block-parallel: the output is a sequence of independent gzip members, so a single-threaded reader (gunzip, zcat, samtools, pysam, ...) reads it unchanged."
     )]
     pub gzip_threads: usize,
 }
@@ -386,15 +409,80 @@ impl AssignQualitiesArgs {
         }
     }
 
-    /// Number of threads used to compress the output, following `--threads`
-    /// when `--gzip-threads` is 0.
+    /// Number of threads used to compress the output when `--gzip-threads`
+    /// is not given: three quarters of `--threads`, mirroring how `sketch`
+    /// splits its budget between its gzip decoder and its workers.
+    #[cfg(feature = "gzip-output")]
+    fn default_gzip_threads(&self) -> usize {
+        // `sketch` never takes the whole budget for the decoder: it keeps at
+        // least one thread for the work itself and never returns 0, so that
+        // with `--threads 1` the *input* decoder still runs on that one
+        // thread. The output writer here instead needs no thread of its own at
+        // all (a single worker simply compresses inline), and leaving the one
+        // core entirely to scoring is strictly better for a small run.
+        let threads = worker_count(self.threads);
+        if threads <= 1 {
+            return 0;
+        }
+        (threads * 3 / 4).max(1).min(threads - 1)
+    }
+
+    /// Number of threads used to compress the output: `--gzip-threads` if it
+    /// was given, otherwise [`AssignQualitiesArgs::default_gzip_threads`].
     #[cfg(feature = "gzip-output")]
     fn gzip_worker_count(&self) -> usize {
         if self.gzip_threads == 0 {
-            worker_count(self.threads)
+            self.default_gzip_threads()
         } else {
             self.gzip_threads
         }
+    }
+
+    /// Number of threads left for scoring after the gzip split.
+    ///
+    /// `--threads` is a *total* budget, exactly as in `sketch`: whatever
+    /// `--gzip-threads` takes is not available for scoring (and vice versa).
+    /// With gzip output off nothing is taken and the whole budget is used,
+    /// so the option-less behaviour is unchanged.
+    fn scoring_threads(&self) -> usize {
+        let requested = worker_count(self.threads);
+        if !self.wants_gzip_output() {
+            return requested;
+        }
+        #[cfg(feature = "gzip-output")]
+        {
+            let gzip_threads = if self.gzip_threads == 0 {
+                // `--gzip-threads` was not given, so three quarters of the
+                // budget goes to compression.
+                self.default_gzip_threads()
+            } else {
+                // An explicit `--gzip-threads` is honoured as written, even if
+                // it is the whole budget; `max(1)` keeps scoring alive then.
+                self.gzip_threads
+            };
+            requested.saturating_sub(gzip_threads).max(1)
+        }
+        #[cfg(not(feature = "gzip-output"))]
+        {
+            // Not reachable: `wants_gzip_output` is always false in this build.
+            requested
+        }
+    }
+
+    /// Whether this invocation will actually produce gzip output.
+    ///
+    /// The same question as [`AssignQualitiesArgs::gzip_enabled`], but without
+    /// the `gzip-output` feature gate, so that [`AssignQualitiesArgs::scoring_threads`]
+    /// exists in every build. Without the feature nothing is ever gzipped,
+    /// which is also true in a build where the flag cannot be set.
+    #[cfg(feature = "gzip-output")]
+    fn wants_gzip_output(&self) -> bool {
+        self.gzip_enabled()
+    }
+
+    #[cfg(not(feature = "gzip-output"))]
+    fn wants_gzip_output(&self) -> bool {
+        false
     }
 
     /// The compression level actually used, with 0 meaning "the default".
@@ -2417,6 +2505,11 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
     args.validate()?;
     let output = args.output_path();
 
+    // `--threads` is the budget for *this stage*. Summing over all stages gives
+    // the peak live thread count (see `run`'s doc comment for details).
+    // Everything before output runs while nothing is compressing, and the
+    // compression threads exist only while records are being written, so in
+    // both cases the full requested budget is available.
     let reader = BufReader::new(File::open(&args.sketch).context("Cannot open sketch")?);
     let sketch: KVmerSet = bincode::deserialize_from(reader)
         .context("Cannot decode sketch; use the matching Skiver source version")?;
@@ -2622,15 +2715,23 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
     let gzipped = args.gzip_enabled();
     #[cfg(not(feature = "gzip-output"))]
     let gzipped = false;
+    #[cfg(feature = "gzip-output")]
     if gzipped {
-        info!("Compressing output as gzip.");
+        info!(
+            "Compressing output as gzip with {} thread(s); {} thread(s) left for scoring.",
+            args.gzip_worker_count(),
+            args.scoring_threads()
+        );
     }
 
     // Both branches have different writer types, so the scoring loop is called
     // once per branch rather than through a trait object: `GzipWriter` is
     // generic over its sink, and boxing it would hide the type without any
     // benefit.
-    let prediction_threads = worker_count(args.threads);
+    //
+    // Compression and scoring overlap, so they share the `--threads` budget:
+    // scoring gets what the gzip split leaves it (see `scoring_threads`).
+    let prediction_threads = args.scoring_threads();
     let counters = if gzipped {
         #[cfg(feature = "gzip-output")]
         {
@@ -3633,12 +3734,63 @@ mod tests {
         args.output = String::from("/tmp/reads.gz.bak");
         assert!(!args.gzip_enabled());
 
-        // `--gzip-threads 0` follows `--threads`.
+        // Without an explicit `--gzip-threads`, three quarters of `--threads`
+        // go to compression — the same split `sketch` uses — and the rest is
+        // what scoring gets.
+        for (threads, gzip, scoring) in [
+            (1usize, 0usize, 1usize),
+            (2, 1, 1),
+            (4, 3, 1),
+            (7, 5, 2),
+            (8, 6, 2),
+            (11, 8, 3),
+            (12, 9, 3),
+            (16, 12, 4),
+            (24, 18, 6),
+        ] {
+            let mut args = options();
+            args.threads = threads;
+            args.gzip = true;
+            assert_eq!(
+                args.gzip_worker_count(),
+                gzip,
+                "--threads {threads} should compress on {gzip} thread(s)"
+            );
+            assert_eq!(
+                args.scoring_threads(),
+                scoring,
+                "--threads {threads} should score on {scoring} thread(s)"
+            );
+        }
+
+        // An explicit `--gzip-threads` is honoured as written and taken out of
+        // the same budget; scoring keeps at least one thread.
         let mut args = options();
         args.threads = 7;
-        assert_eq!(args.gzip_worker_count(), 7);
+        args.gzip = true;
         args.gzip_threads = 3;
         assert_eq!(args.gzip_worker_count(), 3);
+        assert_eq!(args.scoring_threads(), 4);
+        args.gzip_threads = 7;
+        assert_eq!(args.gzip_worker_count(), 7);
+        assert_eq!(args.scoring_threads(), 1);
+        // Asking for far more than `--threads` is allowed, and still leaves a
+        // scorer.
+        args.gzip_threads = 14;
+        assert_eq!(args.gzip_worker_count(), 14);
+        assert_eq!(args.scoring_threads(), 1);
+
+        // Without gzip output nothing is taken out of the budget, so the
+        // existing behaviour is untouched.
+        let mut args = options();
+        args.threads = 11;
+        assert_eq!(args.scoring_threads(), 11);
+        args.gzip_threads = 5; // no effect: output is not gzipped
+        assert_eq!(args.scoring_threads(), 11);
+        // ... but it does take effect once the output is gzipped.
+        args.gzip = true;
+        assert_eq!(args.scoring_threads(), 6);
+        assert_eq!(args.gzip_worker_count(), 5);
     }
 
     #[cfg(feature = "gzip-output")]
