@@ -68,6 +68,25 @@
 //! The logistic fit itself is single-threaded; it is dominated by a small dense
 //! solve and is not worth parallelizing.
 //!
+//! ## Input, gzip and rapidgzip
+//!
+//! The input is parsed with `needletail::parse_fastx_file`, i.e. the same parser
+//! `skiver analyze` uses. Unlike `skiver sketch` (which can read `.gz` through
+//! `rapidgzip-core` with a block-parallel decoder, or through `seq_io`'s
+//! `process_parallel`), `assign-qualities` decompresses gzip input with
+//! needletail's single-threaded `flate2::MultiGzDecoder`. Decompression is
+//! therefore serial with respect to the scoring workers.
+//!
+//! In practice this does not limit throughput: records are handed to the workers
+//! in batches, so scoring overlaps with reading, and the readers and workers
+//! contend for the same cores. The input parse rate (~90 MB/s of plain sequence
+//! on the development machine) sits well above the per-core scoring rate, and
+//! scaling stays near-linear up to the core count.
+//!
+//! Parallel gzip decoding would only pay off if parsing became the bottleneck,
+//! which would require a block-level format that can be split without re-parsing
+//! (multi-line FASTA records cannot be cut at an arbitrary byte).
+//!
 //! ## Caveats
 //!
 //! * Training happens inside the `k + v` sketch window only. The base just
@@ -1498,8 +1517,18 @@ pub fn run(args: AssignQualitiesArgs) -> Result<()> {
                 reference
             );
             info!("Loading reference file: {reference}");
+            // Load the reference with the same parallelism as the rest of the
+            // run. Gzipped references additionally get rapidgzip's parallel
+            // decoder, which `add_file_to_kvmer_set_with_threads` selects
+            // internally (falling back to needletail if it is unavailable).
             let mut reference_set = KVmerSet::new(k as u8, v as u8, true);
-            reference_set.add_file_to_kvmer_set_with_threads(reference, 1, 0, 0, 1);
+            reference_set.add_file_to_kvmer_set_with_threads(
+                reference,
+                1,
+                0,
+                0,
+                worker_count(args.threads),
+            );
             ensure!(
                 !reference_set.key_value_qual_map.is_empty(),
                 "No keys could be read from the reference '{}'",

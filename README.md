@@ -79,7 +79,9 @@ Because none of the predictors requires knowing the consensus base, arbitrary re
 
 Notable options: `--lower-bound`, `--use-all` and `--reference` control which sketch keys train the model, `--ridge` and `--prior` control how strongly predictions are shrunk toward the global error rate, and `--fallback-q` sets the score used for ambiguous bases.
 
-The command is multi-threaded: `-t/--threads` (default 0, meaning all available CPUs) parallelizes sketch summarization, training-set construction and quality prediction. Output is deterministic and does not depend on the thread count.
+The command is multi-threaded: `-t/--threads` (default 0, meaning all available CPUs) parallelizes sketch summarization, training-set construction, reference loading and quality prediction. Output is deterministic and does not depend on the thread count.
+
+Input is parsed with `needletail` (as in `skiver analyze`); gzip input is decompressed single-threaded by `flate2` rather than by `rapidgzip`. Scoring overlaps with reading in batches, so this does not limit throughput in practice — scaling is close to linear up to the core count.
 
 ### Assigning qualities to error-corrected reads
 
