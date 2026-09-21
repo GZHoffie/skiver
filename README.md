@@ -60,12 +60,32 @@ skiver analyze [sequence_file_1] [sequence_file_2] ... -r [reference_file] --use
 
 The input sequence files can be represented using regex. Gzipped files are also accepted.
 
+## Assigning quality scores
+
+`skiver assign-qualities` uses an existing sketch to predict a Phred quality score for every base of a read set, writing a FASTQ file:
+
+```bash
+skiver assign-qualities -s sequences.kvmer -f reads.fastq -o reads.recalibrated.fastq
+```
+
+Instead of covering every base with the exact (*k*, *v*)-mer context that witnessed it, the command fits a per-base error-rate model to the consensus-supported bases of the sketch and then predicts the error rate of every base of the input:
+
+1. Every sketched key gets a consensus value, and the same iterative outlier filter used by `skiver analyze` discards unreliable keys.
+2. Each base inside a consensus-supported value becomes a labelled `correct`/`error` observation. Errors are attributed with skiver's usual *hazard* convention: a value is scanned against its consensus and the scan stops at the first mismatch.
+3. A ridge-regularised logistic regression is fitted to those observations, using only features that can be measured on the read itself — position in the read, read length, the observed base, the previous and next observed base, homopolymer run length, and the GC content of the read.
+4. The fitted model predicts `P(error)` for every base; the Phred score is `-10 log10(P(error))`, clamped to `[--min-q, --max-q]`.
+
+Because none of the predictors requires knowing the consensus base, arbitrary reads can be scored, including contexts the sketch has never seen. Existing quality scores in the input are ignored.
+
+Notable options: `--lower-bound` and `--use-all` control which sketch keys train the model, `--ridge` and `--prior` control how strongly predictions are shrunk toward the global error rate, and `--fallback-q` sets the score used for ambiguous bases.
+
 For the full set of available options, use the help function,
 
 
 ```bash
 skiver sketch -h
 skiver analyze -h
+skiver assign-qualities -h
 ```
 
 ## `skiver` App

@@ -19,7 +19,7 @@ pub enum Mode {
     #[clap(display_order = 2)]
     Analyze(AnalyzeArgs),
 
-    /// Assign support-derived Phred-33 qualities using an existing Skiver sketch.
+    /// Assign regression-predicted Phred-33 qualities using an existing Skiver sketch.
     #[clap(display_order = 3)]
     AssignQualities(AssignQualitiesArgs),
 
