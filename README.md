@@ -60,12 +60,92 @@ skiver analyze [sequence_file_1] [sequence_file_2] ... -r [reference_file] --use
 
 The input sequence files can be represented using regex. Gzipped files are also accepted.
 
+## Assigning quality scores
+
+`skiver assign-qualities` uses an existing sketch to predict a Phred quality score for every base of a read set, writing a FASTQ file:
+
+```bash
+skiver assign-qualities -s sequences.kvmer -f reads.fastq -o reads.recalibrated.fastq
+```
+
+Instead of covering every base with the exact (*k*, *v*)-mer context that witnessed it, the command fits a per-base error-rate model to the consensus-supported bases of the sketch and then predicts the error rate of every base of the input:
+
+1. Every sketched key gets a consensus value, and the same iterative outlier filter used by `skiver analyze` discards unreliable keys.
+2. Each base inside a consensus-supported value becomes a labelled `correct`/`error` observation. Errors are attributed with skiver's usual *hazard* convention: a value is scanned against its consensus and the scan stops at the first mismatch.
+3. A ridge-regularised logistic regression is fitted to those observations, using only features that can be measured on the read itself — position in the read, read length, the observed base, the previous and next observed base, homopolymer run length, and the GC content of the read.
+4. The fitted model predicts `P(error)` for every base; the Phred score is `-10 log10(P(error))`, clamped to `[--min-q, --max-q]`.
+
+Because none of the predictors requires knowing the consensus base, arbitrary reads can be scored, including contexts the sketch has never seen. Existing quality scores in the input are ignored.
+
+Notable options: `--lower-bound`, `--use-all` and `--reference` control which sketch keys train the model, `--ridge` and `--prior` control how strongly predictions are shrunk toward the global error rate, and `--fallback-q` sets the score used for ambiguous bases.
+
+The command is multi-threaded: `-t/--threads` (default 0, meaning all available CPUs) parallelizes sketch summarization, training-set construction, reference loading and quality prediction. Output is deterministic and does not depend on the thread count. The output can additionally be gzip-compressed; see [Compressing the output](#compressing-the-output).
+
+Input is parsed with `needletail` (as in `skiver analyze`); gzip input is decompressed single-threaded by `flate2` rather than by `rapidgzip`. Scoring overlaps with reading in batches, so this does not limit throughput in practice — scaling is close to linear up to the core count.
+
+### Compressing the output
+
+A recalibrated FASTQ is about as large as the input, so the output can be written gzip-compressed with `-z/--gzip`:
+
+```bash
+skiver assign-qualities -s sequences.kvmer -f reads.fastq --gzip -o reads.recalibrated.fastq.gz
+```
+
+An output path ending in `.gz` selects compression even without `--gzip`, so `-o reads.recalibrated.fastq.gz` cannot silently produce an uncompressed file. `-o -` (stdout) works in both modes, so the result can be piped or concatenated straight into another tool.
+
+The file is a normal `.gz` — `gunzip`, `zcat`, `pigz`, `samtools`, `pysam` and Python's `gzip` all read it unchanged. Internally it is written as a sequence of 4 MiB gzip members, which are compressed in parallel and emitted in input order:
+
+| option | default | meaning |
+| --- | --- | --- |
+| `-z`, `--gzip` | off | compress the output (a `.gz` output path implies it) |
+| `--gzip-level` | 6 | 1–12; 9 is the best ratio standard `gzip` reaches, 10–12 (libdeflate only) go further at much lower speed |
+| `--gzip-threads` | 0 | compression threads; 0 means three quarters of `--threads` (as in `sketch`) |
+
+Compression is backed by [libdeflate](https://github.com/ebiggers/libdeflate), which compresses FASTQ about 1.6× faster than `flate2`'s backends at level 6 and about 3× faster at level 9 for the same ratio. A single-threaded reader is unaffected: it decompresses members back to back.
+
+Because scoring and compression overlap, they share the `--threads` budget. As in `sketch`, `--gzip-threads` defaults to three quarters of it and scoring gets the remainder:
+
+| `--threads` | compression | scoring |
+| --- | --- | --- |
+| 1 | 0 (compressed inline, no threads started) | 1 |
+| 2 | 1 | 1 |
+| 4 | 3 | 1 |
+| 8 | 6 | 2 |
+| 11 | 8 | 3 |
+| 12 | 9 | 3 |
+| 16 | 12 | 4 |
+
+`--threads` is a budget for one stage rather than a process-wide cap — the same convention `sketch` uses for its gzip decoder — so the earlier stages (sketch loading, reference loading, summarization, training) use the whole budget, since nothing is compressing while they run. An explicit `--gzip-threads` is honoured as written, so `-t 11 --gzip-threads 11` gives 11 compressors and 1 scorer. Without `--gzip` nothing is taken out of the budget and all `--threads` go to scoring, exactly as before.
+
+On a 125 MB read set (12 cores) the default level 6 added ~2.8 s to a 6.7 s run; level 12, which takes ~26 s single-threaded, took 14.4 s with the default split and 13.3 s at `-t 16`. If a run is compression-bound, raising `--threads` is the cheapest fix, since scoring has little left to do by the time the writer is saturated.
+
+The bytes written are independent of the thread counts: the same input gives the same `.gz` file whatever `--threads` and `--gzip-threads` are set to.
+
+> **Not BGZF.** BGZF is the same "concatenated members" idea with an extra per-member header field for random access. `assign-qualities` writes a stream meant to be piped or concatenated rather than seeked into, so plain members are used — they keep the file readable by tools that do not implement BGZF. Also note the two trade-offs of splitting the stream at all: members are independent, so a single long-range match across a member boundary is not exploited (4 MiB members cost ~0.1% of ratio versus one continuous stream, BGZF's 64 KiB would cost ~5%), and a *truncated* file can be read only up to its last complete member.
+
+The gzip output support is behind the `gzip-output` Cargo feature (enabled by default). Building with `--no-default-features` or without it leaves `assign-qualities` writing plain FASTQ and the three output options above absent.
+
+> **Reference memory:** the reference is *not* loaded as a full (k,v)-mer set (which would cost roughly 1 GB of RAM per megabase of reference). It is reduced on the fly to `key -> value(s)` and only for keys the sketch contains, so memory tracks the overlap between the reference and the sketch rather than the size of the reference — a 60 Mbp reference needs a few hundred megabytes rather than tens of gigabytes. `skiver sketch` and `skiver analyze` still use full (k,v)-mer references.
+
+### Assigning qualities to error-corrected reads
+
+By default the consensus of each key is the *most frequent* value observed in the reads. For **error-corrected** input this can be misleading: a systematic correction (for example a collapsed homopolymer) can make the corrected — and therefore wrong — base the most abundant one, which drives the estimated error rate towards zero.
+
+Supplying a reference defines the consensus from the reference instead, and `--use-all` skips the outlier filter (mirroring `skiver analyze`):
+
+```bash
+skiver assign-qualities -s reads.kvmer -f corrected.fasta -r reference.fasta --use-all -o corrected.fastq
+```
+
+As in `skiver analyze`, `--lower-bound` defaults to 0 when a reference is given (and to 10 otherwise), and a warning is emitted if a reference is supplied without `--use-all`, since the Binomial outlier filter tends to discard exactly the low-consensus keys that error-corrected input produces.
+
 For the full set of available options, use the help function,
 
 
 ```bash
 skiver sketch -h
 skiver analyze -h
+skiver assign-qualities -h
 ```
 
 ## `skiver` App

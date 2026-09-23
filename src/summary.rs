@@ -1,3 +1,4 @@
+use crate::kvmer::KVmerStats;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use crate::types::{EditOperation, ALL_OPERATIONS, SEQ_TO_BYTE, SEQ_TO_CHAR, ValueInfo, NeighborInfo};
@@ -696,5 +697,97 @@ impl ReadPositionSummary {
         }
 
         out
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Parallel merging                                                    */
+/* ------------------------------------------------------------------ */
+//
+// `skiver analyze` summarizes a sketch in a single pass, but the merge helpers
+// below allow the same work to be split across threads and recombined. Every
+// merge appends records in key order, which is the order in which each per-key
+// vector is filled by `get_stats*`, so `Vec` concatenation preserves the indices
+// that the inference code relies on.
+
+impl KVmerSummary {
+    /// Append all per-key records of `other`, preserving key order.
+    pub fn merge(&mut self, other: &mut KVmerSummary) {
+        self.consensus_counts.append(&mut other.consensus_counts);
+        self.total_counts.append(&mut other.total_counts);
+        self.neighbor_counts.append(&mut other.neighbor_counts);
+        for (target, source) in self
+            .consensus_up_to_v_counts
+            .iter_mut()
+            .zip(other.consensus_up_to_v_counts.iter_mut())
+        {
+            target.append(source);
+        }
+        self.key_strings.append(&mut other.key_strings);
+        self.value_strings.append(&mut other.value_strings);
+        self.homopolymer_lengths.append(&mut other.homopolymer_lengths);
+        self.error_counts_per_key.append(&mut other.error_counts_per_key);
+        self.forward_error_counts_per_key
+            .append(&mut other.forward_error_counts_per_key);
+    }
+}
+
+impl ErrorSpectrumSummary {
+    /// Append all per-key records of `other`, preserving key order.
+    pub fn merge(&mut self, other: &mut ErrorSpectrumSummary) {
+        self.error_counts.append(&mut other.error_counts);
+        self.forward_error_counts
+            .append(&mut other.forward_error_counts);
+    }
+}
+
+impl PhredScoreSummary {
+    /// Append all per-key records of `other`, preserving key order.
+    pub fn merge(&mut self, other: &mut PhredScoreSummary) {
+        self.correct_pos_per_key
+            .append(&mut other.correct_pos_per_key);
+        self.error_pos_per_key.append(&mut other.error_pos_per_key);
+    }
+}
+
+impl GCContentSummary {
+    /// Append all per-key records of `other`, preserving key order.
+    pub fn merge(&mut self, other: &mut GCContentSummary) {
+        self.correct_pos_per_key
+            .append(&mut other.correct_pos_per_key);
+        self.error_pos_per_key.append(&mut other.error_pos_per_key);
+    }
+}
+
+impl ReadPositionSummary {
+    /// Append all per-key records of `other`, preserving key order.
+    pub fn merge(&mut self, other: &mut ReadPositionSummary) {
+        self.correct_from_start_per_key
+            .append(&mut other.correct_from_start_per_key);
+        self.correct_from_end_per_key
+            .append(&mut other.correct_from_end_per_key);
+        self.error_from_start_per_key
+            .append(&mut other.error_from_start_per_key);
+        self.error_from_end_per_key
+            .append(&mut other.error_from_end_per_key);
+    }
+}
+
+impl KVmerStats {
+    /// Append all per-key records of `other`, preserving key order.
+    ///
+    /// Both values must have been produced by `get_stats*` over disjoint key
+    /// ranges of the same sketch, in ascending key order.
+    pub fn merge(&mut self, other: &mut KVmerStats) {
+        debug_assert_eq!(self.k, other.k);
+        debug_assert_eq!(self.v, other.v);
+        self.keys.append(&mut other.keys);
+        self.consensus_values.append(&mut other.consensus_values);
+        self.kvmer_summary.merge(&mut other.kvmer_summary);
+        self.error_spectrum.merge(&mut other.error_spectrum);
+        self.phred_summary.merge(&mut other.phred_summary);
+        self.gc_content_summary.merge(&mut other.gc_content_summary);
+        self.read_position_summary
+            .merge(&mut other.read_position_summary);
     }
 }
