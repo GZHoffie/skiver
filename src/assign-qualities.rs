@@ -2163,7 +2163,7 @@ mod gzip_out {
     /// block is strictly no worse for ratio, so shrinking it under `cfg(test)`
     /// tests the same code on inputs small enough to build quickly.
     #[cfg(test)]
-    const TEST_GZIP_BLOCK: usize = 64 << 10;
+    pub(super) const TEST_GZIP_BLOCK: usize = 64 << 10;
 
     /// Uncompressed bytes per gzip member.
     ///
@@ -2219,6 +2219,18 @@ mod gzip_out {
         handles: Vec<std::thread::JoinHandle<()>>,
         /// Members sent to the workers and not yet written to the sink.
         outstanding: usize,
+        /// Index of the next member to hand to a worker.
+        ///
+        /// This is *not* [`Pool::next_out`] plus [`Pool::outstanding`]: a worker
+        /// may finish a member that the sink cannot write yet (members behind it
+        /// are still compressing), which writes the member to `pending` and
+        /// drops `outstanding` without advancing `next_out`. Indices must
+        /// therefore be handed out from a counter of their own, or a later
+        /// member is sent to the workers under the index of one that has already
+        /// been written and buffered, and then waits in `pending` — or fails to
+        /// wait, because it may itself be lost — for a turn that only the lost
+        /// member would have given it. That stalls the writer for good.
+        next_in: usize,
         /// Index of the member the sink expects next.
         next_out: usize,
         /// Members that came back before their turn. Workers run
@@ -2293,7 +2305,8 @@ mod gzip_out {
             let limit = 2 * self.workers;
             {
                 let pool = self.pool.as_mut().unwrap();
-                let index = pool.next_out + pool.outstanding;
+                let index = pool.next_in;
+                pool.next_in += 1;
                 pool.work.send((index, data)).map_err(|_| {
                     anyhow::anyhow!("gzip compression workers stopped unexpectedly")
                 })?;
@@ -2398,6 +2411,7 @@ mod gzip_out {
                 done: done_rx,
                 handles,
                 outstanding: 0,
+                next_in: 0,
                 next_out: 0,
                 pending: std::collections::BTreeMap::new(),
                 failure,
@@ -3633,6 +3647,38 @@ mod tests {
             assert_eq!(
                 parallel, serial,
                 "output depends on the compression thread count"
+            );
+        }
+    }
+
+    #[cfg(feature = "gzip-output")]
+    #[test]
+    fn gzip_writer_survives_members_finishing_out_of_order() {
+        // Regression test for a writer that stalled part-way through a large
+        // file: members were numbered `next_out + outstanding`, so as soon as a
+        // worker returned member *n+1* before member *n*, the writer parked it
+        // in `pending`, dropped `outstanding` without advancing `next_out`, and
+        // the *next* member was handed to a worker under the same index again.
+        // The duplicate overwrote or lost an entry `next_out` was waiting for,
+        // leaving a hole it could never step over; the writer then blocked in
+        // `done.recv()` with nothing left to write.
+        //
+        // Writing a large whole file in one call queues members on all workers,
+        // so some worker finishes its member out of order and the bug is
+        // reached. Before the fix this test hangs; after it, it round-trips.
+        //
+        // `TEST_GZIP_BLOCK` keeps the input cheap: several members in flight at
+        // 64 KiB each. This is a test of the index bookkeeping, so the member
+        // size does not matter.
+        let block = super::gzip_out::TEST_GZIP_BLOCK;
+        let data: Vec<u8> = (0..64 * block).map(|i| b"ACGTN\n"[i % 6]).collect();
+        for threads in [2usize, 3, 8] {
+            let gz = gzip_bytes_in_chunks(&data, 6, threads, 0);
+            assert_eq!(gunzip(&gz), data, "round-trip failed with {threads} threads");
+            assert_eq!(
+                gzip_member_count(&gz),
+                64,
+                "expected one member per block with {threads} threads"
             );
         }
     }
