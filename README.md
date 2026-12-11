@@ -13,7 +13,9 @@ We provide several ways of installing skiver CLI.
 
 ### Conda install
 
-![](https://anaconda.org/bioconda/skiver/badges/version.svg) ![](https://anaconda.org/bioconda/skiver/badges/platforms.svg) ![](https://anaconda.org/bioconda/skiver/badges/downloads.svg)
+[![Anaconda-Server Badge](https://anaconda.org/bioconda/skiver/badges/version.svg)](https://bioconda.github.io/recipes/skiver/README.html)
+[![Anaconda-Server Badge](https://anaconda.org/bioconda/skiver/badges/license.svg)](https://bioconda.github.io/recipes/skiver/README.html)
+[![Anaconda-Server Badge](https://anaconda.org/bioconda/skiver/badges/downloads.svg)](https://bioconda.github.io/recipes/skiver/README.html)
 
 ```bash
 conda install -c bioconda skiver
@@ -221,4 +223,6 @@ I document some key design choices as well as known limitations of skiver in [th
 
 ## Citation
 
-Gu, Z., Sharma, P., Wong, L., & Nagarajan, N. (2026). [Skiver: Reference-free quality control of metagenomic sequencing datasets using (*k*, *v*)-mer Sketches](https://www.biorxiv.org/content/10.64898/2026.02.12.705514v2). *bioRxiv*, 2026-06.
+Gu, Z., Sharma, P., Wong, L., & Nagarajan, N. (2026). Skiver: Reference-free quality control of metagenomic sequencing datasets using (*k*, *v*)-mer sketches. *Genome Biol*. [https://doi.org/10.1186/s13059-026-04382-7](https://doi.org/10.1186/s13059-026-04382-7)
+
+
